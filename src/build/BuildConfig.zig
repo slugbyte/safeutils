@@ -85,7 +85,10 @@ pub fn createBuildOptionModule(self: BuildConfig) *std.Build.Module {
 }
 
 /// run a command at configure time and return its stdout, or null if it failed or printed nothing
+/// the output (git hash, dirty state, date) is not tracked by zig's configure
+/// cache, so poison it or every build would reuse the first stamp
 fn runStdout(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    b.graph.poisonCache();
     if (!std.process.can_spawn) return null;
     return switch (b.runFallible(argv, .{ .stderr_behavior = .ignore })) {
         .success => |stdout| if (stdout.len == 0) null else stdout,
