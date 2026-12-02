@@ -59,33 +59,20 @@ pub const help_msg =
     \\  copy -c **.png img        Create img dir and put all the pngs in it.      
 ;
 
-pub fn main() !void {
-    // Arena intentionally not freed -- OS reclaims on process exit
-    var arena_instance = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    var ctx = try Context.init(arena_instance.allocator());
+pub fn main(init: std.process.Init) !void {
+    // process arena -- freed on process exit
+    var ctx = try Context.init(init.arena.allocator(), init);
     if (ctx.reporter.isError() or ctx.reporter.isWarning()) {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
     if (ctx.flag_help) {
-        util.log("{s}\n\n  Version:\n    {s} {s} {s} ({s}) '{s}'", .{
-            help_msg,
-            build_option.version,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.date,
-            build_option.description,
-        });
+        util.log("{s}\n\n  Version:\n    {s}", .{ help_msg, build_option.version_line });
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
     if (ctx.flag_version) {
-        util.log("copy version: ({s}) {s} {s} -- '{s}'", .{
-            build_option.date,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.description,
-        });
+        util.log("copy version: {s}", .{build_option.version_line});
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
@@ -158,7 +145,7 @@ fn resolveDestination(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]
         }
     } else {
         if (ctx.flag_create) {
-            try ctx.cwd.dir.makePath(dest_input);
+            try ctx.cwd.dir.createDirPath(ctx.io, dest_input);
             should_join_src_to_dest = true;
             ctx.flag_create = false;
         } else {
@@ -202,10 +189,11 @@ fn expandSources(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]const
                     try ctx.reporter.pushError("copy dir requires --dir or --merge: ({s})", .{src_path});
                     continue;
                 }
-                var dir = try ctx.cwd.dir.openDir(src_path, .{ .iterate = true });
-                defer dir.close();
+                var dir = try ctx.cwd.dir.openDir(ctx.io, src_path, .{ .iterate = true });
+                defer dir.close(ctx.io);
                 var walker = try dir.walk(ctx.arena);
-                while (try walker.next()) |item| {
+                defer walker.deinit();
+                while (try walker.next(ctx.io)) |item| {
                     switch (item.kind) {
                         .file, .directory, .sym_link => {
                             try copy_list.append(ctx.arena, .{
@@ -277,7 +265,7 @@ fn clobberDestinations(ctx: *Context, copy_list: []const CopyItem, dest_input: [
     }
 
     if (ctx.flag_create) {
-        ctx.cwd.dir.makePath(dest_input) catch {};
+        ctx.cwd.dir.createDirPath(ctx.io, dest_input) catch {};
     }
     return results.items;
 }
@@ -307,24 +295,24 @@ fn performCopies(ctx: *Context, copy_list: []const CopyItem) ![]bool {
 const CopyItem = struct {
     src: [:0]const u8,
     dest: [:0]const u8,
-    kind: std.fs.File.Kind,
+    kind: std.Io.File.Kind,
 };
 
 inline fn copyFile(ctx: *Context, item: CopyItem) !void {
     util.assert(item.kind == .file);
-    try ctx.cwd.dir.copyFile(item.src, ctx.cwd.dir, item.dest, .{});
+    try ctx.cwd.dir.copyFile(item.src, ctx.cwd.dir, item.dest, ctx.io, .{});
 }
 
 inline fn copySymLink(ctx: *Context, item: CopyItem) !void {
     util.assert(item.kind == .sym_link);
     var link_buffer: util.FilepathBuffer = undefined;
-    const link = try ctx.cwd.dir.readLink(item.src, &link_buffer);
-    try ctx.cwd.dir.symLink(link, item.dest, .{});
+    const link = try ctx.cwd.readLink(item.src, &link_buffer);
+    try ctx.cwd.dir.symLink(ctx.io, link, item.dest, .{});
 }
 
 inline fn copyDir(ctx: *Context, item: CopyItem) !void {
     util.assert(item.kind == .directory);
-    ctx.cwd.dir.makeDir(item.dest) catch |err| switch (err) {
+    ctx.cwd.dir.createDir(ctx.io, item.dest, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {
             if (ctx.flag_dir_style != .Merge) {
                 return err;
@@ -334,7 +322,7 @@ inline fn copyDir(ctx: *Context, item: CopyItem) !void {
     };
 }
 
-pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.fs.File.Kind) !ClobberInfo {
+pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Kind) !ClobberInfo {
     var result = ClobberInfo{};
     if (try ctx.cwd.statNoFollow(clobber_path)) |stat| {
         // In merge mode, only dir-on-dir conflicts are merged. All other
@@ -373,7 +361,7 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.fs.File.Ki
     return result;
 }
 
-fn toCopyUndoKind(kind: std.fs.File.Kind) CopyUndoKind {
+fn toCopyUndoKind(kind: std.Io.File.Kind) CopyUndoKind {
     return switch (kind) {
         .file => .file,
         .directory => .directory,
@@ -400,16 +388,16 @@ fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: [
             .clobber_backup_trashinfo_path = cr.clobber_backup_trashinfo_path,
         }) catch return;
     }
-    const log_path = util.UndoLog.logPath(ctx.arena, "copy-undo.zon") catch return;
-    const was_reset = CopyUndoLog.appendAndSave(ctx.arena, log_path, undo_list.items) catch false;
+    const log_path = util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "copy-undo.zon") catch return;
+    const was_reset = CopyUndoLog.appendAndSave(ctx.arena, ctx.io, log_path, undo_list.items) catch false;
     if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
 }
 
 pub fn undoCopy(ctx: *Context) !void {
-    const log_path = try util.UndoLog.logPath(ctx.arena, "copy-undo.zon");
-    const entries = CopyUndoLog.read(ctx.arena, log_path) catch |err| switch (err) {
+    const log_path = try util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "copy-undo.zon");
+    const entries = CopyUndoLog.read(ctx.arena, ctx.io, log_path) catch |err| switch (err) {
         error.UndoLogCorrupt => {
-            try CopyUndoLog.write(log_path, &.{});
+            try CopyUndoLog.write(ctx.io, log_path, &.{});
             util.log("warning: undo history was corrupt and has been reset", .{});
             util.log("nothing to undo", .{});
             return;
@@ -459,7 +447,7 @@ pub fn undoCopy(ctx: *Context) !void {
     // Step 1: Delete copied files and symlinks.
     for (files) |file| {
         if (file.kind == .file or file.kind == .sym_link) {
-            ctx.cwd.dir.deleteFile(file.dest_path) catch |err| switch (err) {
+            ctx.cwd.dir.deleteFile(ctx.io, file.dest_path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             };
@@ -472,7 +460,7 @@ pub fn undoCopy(ctx: *Context) !void {
         i -= 1;
         const file = files[i];
         if (file.kind == .directory and file.dir_created) {
-            ctx.cwd.dir.deleteDir(file.dest_path) catch |err| switch (err) {
+            ctx.cwd.dir.deleteDir(ctx.io, file.dest_path) catch |err| switch (err) {
                 error.DirNotEmpty => {
                     if (!ctx.flag_silent) util.log("warning: directory not empty, skipped: {s}", .{file.dest_path});
                 },
@@ -496,7 +484,7 @@ pub fn undoCopy(ctx: *Context) !void {
     }
 
     // Remove the entry from the log only after successful undo.
-    try CopyUndoLog.write(log_path, entries[0 .. entries.len - 1]);
+    try CopyUndoLog.write(ctx.io, log_path, entries[0 .. entries.len - 1]);
 
     if (!ctx.flag_silent) util.log("undo complete", .{});
 }
@@ -507,6 +495,7 @@ pub fn logUsage() void {
 
 pub const Context = struct {
     arena: Allocator,
+    io: std.Io,
     cwd: util.WorkDir,
     reporter: util.Reporter,
 
@@ -526,14 +515,15 @@ pub const Context = struct {
         .setProgramPathFn = FlagParser.noopSetProgramPath,
     },
 
-    pub fn init(arena: Allocator) !Context {
+    pub fn init(arena: Allocator, process: std.process.Init) !Context {
         var result: Context = .{
             .arena = arena,
-            .cwd = util.WorkDir.cwd(),
+            .io = process.io,
+            .cwd = util.WorkDir.cwd(process.io, process.environ_map),
             .reporter = util.Reporter.init(arena),
         };
-        try FlagParser.parseProcessArgs(&result.flag_parser, result.arena);
-        if (builtin.mode == .Debug) {
+        try FlagParser.parseProcessArgs(&result.flag_parser, result.arena, process.minimal.args);
+        if (builtin.mode == .debug) {
             util.log("**************************************************************", .{});
             util.debugPrintArgIterator(&result.args, "args:", true);
             util.debugPrintPositionalList(result.positionals, "positionals:");
@@ -550,7 +540,7 @@ pub const Context = struct {
 
         /// greater priority wins
         pub fn setPriority(self: *DirStyle, value: DirStyle) void {
-            if (@intFromEnum(value) > @intFromEnum(self.*)) {
+            if (@backingInt(value) > @backingInt(self.*)) {
                 self.* = value;
             }
         }

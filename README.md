@@ -25,14 +25,21 @@ USAGE: trash files.. (--flags)
   Undo:
     -u --undo                 Undo the most recent trash operation.
 
-  Revert and Fetch: (linux-only)
+  Revert and Fetch:
     -r --revert trashfile     Revert a trash file to its original location.
     -f --fetch  trashfile     Fetch a trash file to the current directory.
                               Fetch and Revert also manage .trashinfo files.
+                              linux: $XDG_DATA_HOME/Trash/info
+                              macOS: $XDG_CACHE_HOME/safeutils/trash
 
     FZF:
     -R --revert-fzf           Use fzf to revert a trash file.
     -F --fetch-fzf            Use fzf to fetch a trash file to the current dir.
+
+    Prune:
+    --prune                   Delete .trashinfo files whose trash file is gone
+                              (trash emptied or restored outside safeutils), or,
+                              on macOS, was replaced by a different item.
 
     FZF Preview Options: (Combine with --revert-fzf or --fetch-fzf)
     --viu                  Add support for viu block image display in fzf preview.

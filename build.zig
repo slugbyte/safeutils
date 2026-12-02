@@ -33,9 +33,7 @@ pub fn build(b: *std.Build) void {
         install_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
         const run_cmd = b.addRunArtifact(exe);
-        if (b.args) |args| {
-            run_cmd.addArgs(args);
-        }
+        run_cmd.addPassthruArgs();
         const run_step = b.step(b.fmt("{s}", .{exe_name}), b.fmt("Run {s} util.", .{exe_name}));
         run_step.dependOn(&run_cmd.step);
     }
@@ -61,6 +59,5 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test.step);
     }
 
-    var update_readme = build_pkg.UpdateReadme.init(b);
-    b.getInstallStep().dependOn(&update_readme.step);
+    b.getInstallStep().dependOn(build_pkg.readme.addUpdateStep(b));
 }

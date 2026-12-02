@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
-const fs = std.fs;
-const Child = std.process.Child;
+const Io = std.Io;
+
+pub const io = testing.io;
 
 /// Result from running a CLI binary in a test.
 pub const CliResult = struct {
@@ -22,49 +24,60 @@ pub const EnvVar = struct {
 
 /// Runs a binary at `exe_path` with the given args inside `cwd_dir`.
 /// Returns captured stdout, stderr, and exit code.
-pub fn runBinary(exe_path: []const u8, cwd_dir: fs.Dir, args: []const []const u8) CliResult {
+pub fn runBinary(exe_path: []const u8, cwd_dir: Io.Dir, args: []const []const u8) CliResult {
     return runBinaryWithEnv(exe_path, cwd_dir, args, &.{});
 }
 
-pub fn runBinaryWithEnv(exe_path: []const u8, cwd_dir: fs.Dir, args: []const []const u8, env_overrides: []const EnvVar) CliResult {
+pub fn runBinaryWithEnv(exe_path: []const u8, cwd_dir: Io.Dir, args: []const []const u8, env_overrides: []const EnvVar) CliResult {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(testing.allocator);
 
     argv.append(testing.allocator, exe_path) catch @panic("OOM");
     argv.appendSlice(testing.allocator, args) catch @panic("OOM");
 
-    var env_map = std.process.getEnvMap(testing.allocator) catch @panic("failed to read env map");
+    var env_map = testing.environ.createMap(testing.allocator) catch @panic("failed to read env map");
     defer env_map.deinit();
     for (env_overrides) |item| {
         env_map.put(item.key, item.value) catch @panic("failed to set env var");
     }
 
-    var child = Child.init(argv.items, testing.allocator);
-    child.cwd_dir = cwd_dir;
-    child.env_map = &env_map;
-    child.stderr_behavior = .Pipe;
-    child.stdout_behavior = .Pipe;
+    return runArgv(argv.items, cwd_dir, &env_map) catch @panic("failed to run binary");
+}
 
-    child.spawn() catch @panic("failed to spawn binary");
-
-    var stdout: std.ArrayList(u8) = .empty;
-    var stderr: std.ArrayList(u8) = .empty;
-    child.collectOutput(testing.allocator, &stdout, &stderr, 64 * 1024) catch @panic("failed to collect output");
-    const term = child.wait() catch @panic("failed to wait for binary");
-
-    const code: ?u8 = switch (term) {
-        .Exited => |c| c,
+/// Spawn `argv` in `cwd_dir`, collect stdout and stderr, and wait for it to exit.
+pub fn runArgv(argv: []const []const u8, cwd_dir: Io.Dir, environ_map: ?*const std.process.Environ.Map) !CliResult {
+    const result = try std.process.run(testing.allocator, io, .{
+        .argv = argv,
+        .cwd = .{ .dir = cwd_dir },
+        .environ_map = environ_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    const code: ?u8 = switch (result.term) {
+        .exited => |c| c,
         else => null,
     };
     return .{
-        .stderr = stderr.toOwnedSlice(testing.allocator) catch @panic("OOM"),
-        .stdout = stdout.toOwnedSlice(testing.allocator) catch @panic("OOM"),
+        .stderr = result.stderr,
+        .stdout = result.stdout,
         .code = code,
     };
 }
 
-pub fn runBinaryWithIsolatedTrash(exe_path: []const u8, cwd_dir: fs.Dir, args: []const []const u8) CliResult {
-    const cwd_abs = cwd_dir.realpathAlloc(testing.allocator, ".") catch @panic("failed to resolve cwd path");
+/// trash dirs used by runBinaryWithIsolatedTrash, relative to the test cwd
+pub const trash_files_dir = switch (builtin.os.tag) {
+    .linux => ".xdg-data/Trash/files",
+    .macos => ".Trash",
+    else => @compileError("os not supported"),
+};
+pub const trash_info_dir = switch (builtin.os.tag) {
+    .linux => ".xdg-data/Trash/info",
+    .macos => ".xdg-cache/safeutils/trash",
+    else => @compileError("os not supported"),
+};
+
+pub fn runBinaryWithIsolatedTrash(exe_path: []const u8, cwd_dir: Io.Dir, args: []const []const u8) CliResult {
+    const cwd_abs = realpathAlloc(cwd_dir) catch @panic("failed to resolve cwd path");
     defer testing.allocator.free(cwd_abs);
 
     const xdg_data_home = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-data", .{cwd_abs}) catch @panic("OOM");
@@ -73,8 +86,22 @@ pub fn runBinaryWithIsolatedTrash(exe_path: []const u8, cwd_dir: fs.Dir, args: [
     const xdg_cache_home = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-cache", .{cwd_abs}) catch @panic("OOM");
     defer testing.allocator.free(xdg_cache_home);
 
-    cwd_dir.makePath(".xdg-data/Trash/files") catch @panic("failed to create isolated trash files dir");
-    cwd_dir.makePath(".xdg-data/Trash/info") catch @panic("failed to create isolated trash info dir");
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/files") catch @panic("failed to create isolated trash files dir");
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/info") catch @panic("failed to create isolated trash info dir");
+    const mac_trash_dir = std.fmt.allocPrint(testing.allocator, "{s}/.Trash", .{cwd_abs}) catch @panic("OOM");
+    defer testing.allocator.free(mac_trash_dir);
+
+    if (builtin.os.tag == .macos) {
+        cwd_dir.createDirPath(io, ".Trash") catch @panic("failed to create isolated macOS trash dir");
+        // /usr/bin/trash ignores $HOME and would use the real ~/.Trash, so
+        // override the trash dir to force the manual (isolated) trash path.
+        return runBinaryWithEnv(exe_path, cwd_dir, args, &.{
+            .{ .key = "HOME", .value = cwd_abs },
+            .{ .key = "XDG_DATA_HOME", .value = xdg_data_home },
+            .{ .key = "XDG_CACHE_HOME", .value = xdg_cache_home },
+            .{ .key = "SAFEUTILS_TRASH_DIR", .value = mac_trash_dir },
+        });
+    }
 
     return runBinaryWithEnv(exe_path, cwd_dir, args, &.{
         .{ .key = "HOME", .value = cwd_abs },
@@ -83,22 +110,42 @@ pub fn runBinaryWithIsolatedTrash(exe_path: []const u8, cwd_dir: fs.Dir, args: [
     });
 }
 
-pub fn writeFile(dir: fs.Dir, name: []const u8, content: []const u8) !void {
-    const file = try dir.createFile(name, .{});
-    defer file.close();
-    try file.writeAll(content);
+/// absolute path of `dir`, caller owns the result (testing.allocator)
+pub fn realpathAlloc(dir: Io.Dir) ![]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try dir.realPath(io, &buffer);
+    return testing.allocator.dupe(u8, buffer[0..len]);
 }
 
-pub fn readFile(dir: fs.Dir, name: []const u8) ![]u8 {
-    return try dir.readFileAlloc(testing.allocator, name, 64 * 1024);
+/// resolve `path` relative to the process cwd into `buffer`
+pub fn realpath(path: []const u8, buffer: []u8) ![]u8 {
+    const len = try Io.Dir.cwd().realPathFile(io, path, buffer);
+    return buffer[0..len];
 }
 
-pub fn fileExists(dir: fs.Dir, path: []const u8) bool {
-    _ = dir.statFile(path) catch return false;
+pub fn readLink(dir: Io.Dir, path: []const u8, buffer: []u8) ![]u8 {
+    const len = try dir.readLink(io, path, buffer);
+    return buffer[0..len];
+}
+
+pub fn writeFile(dir: Io.Dir, name: []const u8, content: []const u8) !void {
+    try dir.writeFile(io, .{ .sub_path = name, .data = content });
+}
+
+pub fn writeExecutable(dir: Io.Dir, name: []const u8, content: []const u8) !void {
+    try dir.writeFile(io, .{ .sub_path = name, .data = content, .flags = .{ .permissions = .executable_file } });
+}
+
+pub fn readFile(dir: Io.Dir, name: []const u8) ![]u8 {
+    return try dir.readFileAlloc(io, name, testing.allocator, .limited(64 * 1024));
+}
+
+pub fn fileExists(dir: Io.Dir, path: []const u8) bool {
+    _ = dir.statFile(io, path, .{}) catch return false;
     return true;
 }
 
-pub fn dirExists(dir: fs.Dir, path: []const u8) bool {
-    const stat = dir.statFile(path) catch return false;
+pub fn dirExists(dir: Io.Dir, path: []const u8) bool {
+    const stat = dir.statFile(io, path, .{}) catch return false;
     return stat.kind == .directory;
 }

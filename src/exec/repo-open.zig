@@ -56,34 +56,22 @@ const CommandResult = struct {
     exit_code: ?u8,
 };
 
-pub fn main() !void {
-    var arena_instance = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const arena = arena_instance.allocator();
-    var ctx = try Context.init(arena);
+pub fn main(init: std.process.Init) !void {
+    // process arena -- freed on process exit
+    const arena = init.arena.allocator();
+    var ctx = try Context.init(arena, init);
 
     if (ctx.reporter.isError()) {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
     if (ctx.flag_help) {
-        util.log("{s}\n\n  Version:\n    {s} {s} {s} ({s}) '{s}'", .{
-            help_msg,
-            build_option.version,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.date,
-            build_option.description,
-        });
+        util.log("{s}\n\n  Version:\n    {s}", .{ help_msg, build_option.version_line });
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
     if (ctx.flag_version) {
-        util.log("repo-open version: ({s}) {s} {s} -- '{s}'", .{
-            build_option.date,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.description,
-        });
+        util.log("repo-open version: {s}", .{build_option.version_line});
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
@@ -117,18 +105,18 @@ pub fn main() !void {
         },
     };
 
-    var child = util.exec.spawn(ctx.arena, .{
+    var child = util.exec.spawn(ctx.io, .{
         .args = &.{ opener, url },
-        .stdin_behavior = .Ignore,
-        .stdout_behavior = .Ignore,
-        .stderr_behavior = .Ignore,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
     }) catch |err| {
         try ctx.reporter.pushError("failed to start opener '{s}': {t}", .{ opener, err });
         ctx.reporter.EXIT_WITH_REPORT(2);
     };
 
-    switch (try child.wait()) {
-        .Exited => |code| {
+    switch (try child.wait(ctx.io)) {
+        .exited => |code| {
             if (code != 0) {
                 try ctx.reporter.pushError("opener '{s}' exited with status {d}", .{ opener, code });
                 ctx.reporter.EXIT_WITH_REPORT(2);
@@ -201,7 +189,6 @@ fn parseSelectedRemote(ctx: *Context, remote: RemoteEntry) !RepoRemote {
             try ctx.reporter.pushError("could not parse remote url for '{s}': {s}", .{ remote.name, remote.url });
             ctx.reporter.EXIT_WITH_REPORT(1);
         },
-        else => return err,
     };
 
     return .{
@@ -218,7 +205,7 @@ fn listRemotes(ctx: *Context, repo_kind: RepoKind) ![]RemoteEntry {
 
     switch (repo_kind) {
         .jj => {
-            const result = try runCommandCapture(ctx.arena, &.{ "jj", "git", "remote", "list" });
+            const result = try runCommandCapture(ctx, &.{ "jj", "git", "remote", "list" });
             if (result.exit_code == null or result.exit_code.? != 0) {
                 try ctx.reporter.pushError("failed to list jj remotes", .{});
                 ctx.reporter.EXIT_WITH_REPORT(1);
@@ -242,7 +229,7 @@ fn listRemotes(ctx: *Context, repo_kind: RepoKind) ![]RemoteEntry {
             }
         },
         .git => {
-            const names_result = try runCommandCapture(ctx.arena, &.{ "git", "remote" });
+            const names_result = try runCommandCapture(ctx, &.{ "git", "remote" });
             if (names_result.exit_code == null or names_result.exit_code.? != 0) {
                 try ctx.reporter.pushError("failed to list git remotes", .{});
                 ctx.reporter.EXIT_WITH_REPORT(1);
@@ -253,7 +240,7 @@ fn listRemotes(ctx: *Context, repo_kind: RepoKind) ![]RemoteEntry {
                 const name = util.trim(line_raw);
                 if (name.len == 0) continue;
 
-                const url_result = try runCommandCapture(ctx.arena, &.{ "git", "remote", "get-url", name });
+                const url_result = try runCommandCapture(ctx, &.{ "git", "remote", "get-url", name });
                 if (url_result.exit_code == null or url_result.exit_code.? != 0) {
                     try ctx.reporter.pushError("failed to resolve git remote url for: {s}", .{name});
                     ctx.reporter.EXIT_WITH_REPORT(1);
@@ -295,7 +282,7 @@ fn buildTargetUrl(ctx: *Context, repo_kind: RepoKind, remote: RepoRemote) ![]con
         return base_url;
     }
 
-    if (try currentGitBranch(ctx.arena)) |branch| {
+    if (try currentGitBranch(ctx)) |branch| {
         const encoded = try urlEncodePathSegment(ctx.arena, branch);
         return switch (remote.provider) {
             .github => try util.fmt(ctx.arena, "{s}/tree/{s}", .{ base_url, encoded }),
@@ -304,7 +291,7 @@ fn buildTargetUrl(ctx: *Context, repo_kind: RepoKind, remote: RepoRemote) ![]con
         };
     }
 
-    if (try currentGitCommit(ctx.arena)) |commit| {
+    if (try currentGitCommit(ctx)) |commit| {
         const encoded = try urlEncodePathSegment(ctx.arena, commit);
         return switch (remote.provider) {
             .github => try util.fmt(ctx.arena, "{s}/commit/{s}", .{ base_url, encoded }),
@@ -316,52 +303,40 @@ fn buildTargetUrl(ctx: *Context, repo_kind: RepoKind, remote: RepoRemote) ![]con
     return base_url;
 }
 
-fn currentGitBranch(arena: Allocator) !?[]const u8 {
-    const result = try runCommandCapture(arena, &.{ "git", "symbolic-ref", "--quiet", "--short", "HEAD" });
+fn currentGitBranch(ctx: *Context) !?[]const u8 {
+    const result = try runCommandCapture(ctx, &.{ "git", "symbolic-ref", "--quiet", "--short", "HEAD" });
     if (result.exit_code == null or result.exit_code.? != 0) return null;
     const value = util.trim(result.stdout);
     if (value.len == 0) return null;
     return value;
 }
 
-fn currentGitCommit(arena: Allocator) !?[]const u8 {
-    const result = try runCommandCapture(arena, &.{ "git", "rev-parse", "--verify", "HEAD" });
+fn currentGitCommit(ctx: *Context) !?[]const u8 {
+    const result = try runCommandCapture(ctx, &.{ "git", "rev-parse", "--verify", "HEAD" });
     if (result.exit_code == null or result.exit_code.? != 0) return null;
     const value = util.trim(result.stdout);
     if (value.len == 0) return null;
     return value;
 }
 
-fn runCommandCapture(arena: Allocator, args: []const []const u8) !CommandResult {
-    var child = try util.exec.spawn(arena, .{
-        .args = args,
-        .stdin_behavior = .Ignore,
-        .stdout_behavior = .Pipe,
-        .stderr_behavior = .Pipe,
-    });
-
-    const stdout = child.stdout.?.readToEndAlloc(arena, MAX_CAPTURE_BYTES) catch |err| switch (err) {
-        error.FileTooBig => return error.OutputTooLarge,
+fn runCommandCapture(ctx: *Context, args: []const []const u8) !CommandResult {
+    const result = std.process.run(ctx.arena, ctx.io, .{
+        .argv = args,
+        .stdout_limit = .limited(MAX_CAPTURE_BYTES),
+        .stderr_limit = .limited(MAX_CAPTURE_BYTES),
+    }) catch |err| switch (err) {
+        error.StreamTooLong => return error.OutputTooLarge,
         else => return err,
     };
-    child.stdout.?.close();
-    child.stdout = null;
 
-    const stderr = child.stderr.?.readToEndAlloc(arena, MAX_CAPTURE_BYTES) catch |err| switch (err) {
-        error.FileTooBig => return error.OutputTooLarge,
-        else => return err,
-    };
-    child.stderr.?.close();
-    child.stderr = null;
-
-    const exit_code: ?u8 = switch (try child.wait()) {
-        .Exited => |code| @as(u8, @truncate(code)),
+    const exit_code: ?u8 = switch (result.term) {
+        .exited => |code| code,
         else => null,
     };
 
     return .{
-        .stdout = stdout,
-        .stderr = stderr,
+        .stdout = result.stdout,
+        .stderr = result.stderr,
         .exit_code = exit_code,
     };
 }
@@ -405,8 +380,8 @@ fn parseRemoteUrl(url_raw: []const u8) !ParsedRemote {
     }
 
     const host_clean = trimPort(host);
-    var repo_path = std.mem.trimLeft(u8, path, "/");
-    repo_path = std.mem.trimRight(u8, repo_path, "/");
+    var repo_path = std.mem.trimStart(u8, path, "/");
+    repo_path = std.mem.trimEnd(u8, repo_path, "/");
     if (std.mem.endsWith(u8, repo_path, ".git")) {
         repo_path = repo_path[0 .. repo_path.len - 4];
     }
@@ -447,19 +422,20 @@ fn isUnreservedByte(char: u8) bool {
 }
 
 fn urlEncodePathSegment(arena: Allocator, value: []const u8) ![]const u8 {
-    var result = std.ArrayList(u8).empty;
+    var result: std.Io.Writer.Allocating = .init(arena);
     for (value) |char| {
         if (isUnreservedByte(char)) {
-            try result.append(arena, char);
+            try result.writer.writeByte(char);
         } else {
-            try result.writer(arena).print("%{X:0>2}", .{char});
+            try result.writer.print("%{X:0>2}", .{char});
         }
     }
-    return result.items;
+    return result.written();
 }
 
 const Context = struct {
     arena: Allocator,
+    io: std.Io,
     reporter: Reporter,
     cwd: WorkDir,
 
@@ -493,13 +469,14 @@ const Context = struct {
         c,
     };
 
-    fn init(arena: Allocator) !Context {
+    fn init(arena: Allocator, process: std.process.Init) !Context {
         var result: Context = .{
             .arena = arena,
+            .io = process.io,
             .reporter = Reporter.init(arena),
-            .cwd = WorkDir.cwd(),
+            .cwd = WorkDir.cwd(process.io, process.environ_map),
         };
-        try result.flag_parser.parseProcessArgs(arena);
+        try result.flag_parser.parseProcessArgs(arena, process.minimal.args);
         return result;
     }
 

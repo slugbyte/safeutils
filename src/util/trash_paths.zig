@@ -14,19 +14,23 @@ pub const ResolveOptions = struct {
 
 pub const TrashPaths = struct {
     files_dir: []const u8,
-    info_dir: ?[]const u8,
+    info_dir: []const u8,
+    /// macOS only: trash with the system trash command (Finder compatible)
+    /// when it is installed. false when the trash dir was overridden, since
+    /// the system command always uses the user's real trash.
+    use_system_trash: bool = false,
 };
 
-pub fn resolve(allocator: Allocator, options: ResolveOptions) !TrashPaths {
-    const env_trash_dir = try util.env.getOptional(allocator, ENV_TRASH_DIR);
-    const env_trash_info_dir = try util.env.getOptional(allocator, ENV_TRASH_INFO_DIR);
+pub fn resolve(allocator: Allocator, environ: *const util.env.Map, options: ResolveOptions) !TrashPaths {
+    const env_trash_dir = util.env.getOptional(environ, ENV_TRASH_DIR);
+    const env_trash_info_dir = util.env.getOptional(environ, ENV_TRASH_INFO_DIR);
 
     const files_dir = if (options.cli_trash_dir) |path|
         path
     else if (env_trash_dir) |path|
         path
     else
-        try util.dirpath.trash(allocator);
+        try util.dirpath.trash(allocator, environ);
 
     const info_dir = switch (builtin.os.tag) {
         .linux => blk: {
@@ -39,19 +43,20 @@ pub fn resolve(allocator: Allocator, options: ResolveOptions) !TrashPaths {
             if (options.cli_trash_dir != null or env_trash_dir != null) {
                 break :blk try deriveInfoDirFromFilesDir(allocator, files_dir);
             }
-            break :blk try util.dirpath.trashInfo(allocator);
+            break :blk try util.dirpath.trashInfo(allocator, environ);
         },
-        else => blk: {
-            if (options.cli_trash_info_dir != null or env_trash_info_dir != null) {
-                return error.TrashInfoDirUnsupportedOnThisOs;
-            }
-            break :blk null;
-        },
+        // macOS keeps .trashinfo files in safeutils' own dir (see dirpath.trashInfo),
+        // so it is not derived from the trash files dir like on linux.
+        .macos => options.cli_trash_info_dir orelse env_trash_info_dir orelse
+            try util.dirpath.trashInfo(allocator, environ),
+        else => @compileError("os not supported"),
     };
 
     return .{
         .files_dir = files_dir,
         .info_dir = info_dir,
+        .use_system_trash = builtin.os.tag == .macos and
+            options.cli_trash_dir == null and env_trash_dir == null,
     };
 }
 

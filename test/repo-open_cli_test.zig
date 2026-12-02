@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
 const fs = std.fs;
-const Child = std.process.Child;
 const test_config = @import("test_config");
 const util = @import("test_util.zig");
+const io = util.io;
 
 var resolved_path_buf: [fs.max_path_bytes]u8 = undefined;
 var resolved_path_len: ?usize = null;
@@ -11,72 +11,54 @@ var resolved_path_len: ?usize = null;
 fn getRepoOpenExePath() []const u8 {
     if (resolved_path_len) |len| return resolved_path_buf[0..len];
     const exe_path = @field(test_config, "repo-open_exe_path");
-    const result = fs.cwd().realpath(exe_path, &resolved_path_buf) catch
+    const result = util.realpath(exe_path, &resolved_path_buf) catch
         @panic("failed to resolve repo-open binary path");
     resolved_path_len = result.len;
     return result;
 }
 
-fn runRepoOpen(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
+fn runRepoOpen(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
     return util.runBinary(getRepoOpenExePath(), cwd_dir, args);
 }
 
 fn ensureCommandExists(name: []const u8) !void {
-    var child = Child.init(&.{ name, "--version" }, testing.allocator);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    child.spawn() catch |err| switch (err) {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ name, "--version" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
-    _ = try child.wait();
+    _ = try child.wait(io);
 }
 
-fn runCommand(cwd_dir: fs.Dir, args: []const []const u8) !void {
-    var child = Child.init(args, testing.allocator);
-    child.cwd_dir = cwd_dir;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    try child.spawn();
-    const term = try child.wait();
+fn runCommand(cwd_dir: std.Io.Dir, args: []const []const u8) !void {
+    var child = try std.process.spawn(io, .{
+        .argv = args,
+        .cwd = .{ .dir = cwd_dir },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const term = try child.wait(io);
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             if (code != 0) return error.TestUnexpectedResult;
         },
         else => return error.TestUnexpectedResult,
     }
 }
 
-fn runCommandCaptureStdout(cwd_dir: fs.Dir, args: []const []const u8) ![]u8 {
-    var child = Child.init(args, testing.allocator);
-    child.cwd_dir = cwd_dir;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
-
-    var stdout: std.ArrayList(u8) = .empty;
-    var stderr: std.ArrayList(u8) = .empty;
-    defer stderr.deinit(testing.allocator);
-    try child.collectOutput(testing.allocator, &stdout, &stderr, 64 * 1024);
-
-    const term = try child.wait();
-    switch (term) {
-        .Exited => |code| {
-            if (code != 0) {
-                stdout.deinit(testing.allocator);
-                return error.TestUnexpectedResult;
-            }
-        },
-        else => {
-            stdout.deinit(testing.allocator);
-            return error.TestUnexpectedResult;
-        },
+fn runCommandCaptureStdout(cwd_dir: std.Io.Dir, args: []const []const u8) ![]u8 {
+    const result = try util.runArgv(args, cwd_dir, null);
+    testing.allocator.free(result.stderr);
+    if (result.code == null or result.code.? != 0) {
+        testing.allocator.free(result.stdout);
+        return error.TestUnexpectedResult;
     }
-
-    return try stdout.toOwnedSlice(testing.allocator);
+    return result.stdout;
 }
 
 fn initGitRepoWithRemote(tmp: anytype, remote_url: []const u8) !void {

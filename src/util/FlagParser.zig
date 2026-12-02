@@ -19,16 +19,14 @@ pub const ArgType = enum {
     NotPositional,
 };
 
-pub fn parse(flag_parser: *FlagParser, allocator: Allocator, args: []const [:0]u8) !void {
+pub fn parse(flag_parser: *FlagParser, allocator: Allocator, args: []const [:0]const u8) !void {
     var iter = ArgIterator.init(args);
     defer {
         iter.reset();
-        if (!flag_parser.setArgIteratorFn(flag_parser, iter)) {
-            iter.deinit(allocator);
-        }
+        _ = flag_parser.setArgIteratorFn(flag_parser, iter);
     }
 
-    const program_path = try allocator.dupeZ(u8, iter.next().?);
+    const program_path = try allocator.dupeSentinel(u8, iter.next().?, 0);
     errdefer allocator.free(program_path);
     if (!flag_parser.setProgramPathFn(flag_parser, program_path)) {
         allocator.free(program_path);
@@ -38,7 +36,7 @@ pub fn parse(flag_parser: *FlagParser, allocator: Allocator, args: []const [:0]u
     errdefer positional_list.deinit(allocator);
     while (iter.next()) |arg| {
         if (try flag_parser.parseFn(flag_parser, arg, &iter) == .Positional) {
-            try positional_list.append(allocator, try allocator.dupeZ(u8, arg));
+            try positional_list.append(allocator, try allocator.dupeSentinel(u8, arg, 0));
         }
     }
 
@@ -48,8 +46,9 @@ pub fn parse(flag_parser: *FlagParser, allocator: Allocator, args: []const [:0]u
     }
 }
 
-pub fn parseProcessArgs(flag_parser: *FlagParser, allocator: Allocator) !void {
-    try parse(flag_parser, allocator, try std.process.argsAlloc(allocator));
+/// `arena` must be an arena-style allocator, see `std.process.Args.toSlice`
+pub fn parseProcessArgs(flag_parser: *FlagParser, arena: Allocator, args: std.process.Args) !void {
+    try parse(flag_parser, arena, try args.toSlice(arena));
 }
 
 pub fn noopSetProgramPath(_: *FlagParser, _: [:0]const u8) bool {

@@ -55,32 +55,19 @@ pub const help_msg =
     \\    -h --help     Print this help
 ;
 
-pub fn main() !void {
-    // Arena intentionally not freed -- OS reclaims on process exit
-    var arena_instance = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const arena = arena_instance.allocator();
-    var ctx = try Context.init(arena);
-    if (builtin.mode == .Debug) ctx.debugPrint();
+pub fn main(init: std.process.Init) !void {
+    // process arena -- freed on process exit
+    const arena = init.arena.allocator();
+    var ctx = try Context.init(arena, init);
+    if (builtin.mode == .debug) ctx.debugPrint();
 
     if (ctx.flag_help) {
-        util.log("{s}\n\n  Version:\n    {s} {s} {s} ({s}) '{s}'", .{
-            help_msg,
-            build_option.version,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.date,
-            build_option.description,
-        });
+        util.log("{s}\n\n  Version:\n    {s}", .{ help_msg, build_option.version_line });
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
     if (ctx.flag_version) {
-        util.log("move version: ({s}) {s} {s} -- '{s}'", .{
-            build_option.date,
-            build_option.change_id[0..8],
-            build_option.commit_id[0..8],
-            build_option.description,
-        });
+        util.log("move version: {s}", .{build_option.version_line});
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
@@ -147,7 +134,7 @@ pub fn main() !void {
             }
 
             const undo_data = try move(&ctx, src_path, dest_path);
-            persistUndoLog(ctx.arena, &.{undo_data});
+            persistUndoLog(&ctx, &.{undo_data});
         },
         else => {
             const src_path_list = ctx.positionals[0 .. ctx.positionals.len - 1];
@@ -208,7 +195,7 @@ pub fn main() !void {
                 const undo_data = try move(&ctx, src_path, dest_path);
                 try undo_list.append(arena, undo_data);
             }
-            persistUndoLog(ctx.arena, undo_list.items);
+            persistUndoLog(&ctx, undo_list.items);
             if (!ctx.flag_silent) util.log("moved {d}/{d} files", .{ src_path_list.len, src_path_list.len });
         },
     }
@@ -221,7 +208,7 @@ pub fn main() !void {
 pub fn checkDest(
     ctx: *Context,
     dest_path: []const u8,
-    dest_stat: std.fs.File.Stat,
+    dest_stat: std.Io.File.Stat,
     /// dest_is_into_path is a strange name.. it just means that dest_path has been created from og_dest/og_src
     dest_is_into_path: bool,
 ) !bool {
@@ -276,7 +263,7 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
 
     if (std.mem.endsWith(u8, real_dest_path, "/")) {
         const file_name = std.fs.path.basename(src_path);
-        real_dest_path = try std.fmt.bufPrintZ(&rename_buffer, "{s}{s}", .{ real_dest_path, file_name });
+        real_dest_path = try std.fmt.bufPrintSentinel(&rename_buffer, "{s}{s}", .{ real_dest_path, file_name }, 0);
     }
 
     const abs_src = try ctx.cwd.realpathZ(ctx.arena, src_path);
@@ -321,17 +308,17 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
     return undo;
 }
 
-fn persistUndoLog(allocator: Allocator, undo_files: []const MoveUndoData) void {
-    const log_path = util.UndoLog.logPath(allocator, "move-undo.zon") catch return;
-    const was_reset = MoveUndoLog.appendAndSave(allocator, log_path, undo_files) catch false;
+fn persistUndoLog(ctx: *Context, undo_files: []const MoveUndoData) void {
+    const log_path = util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon") catch return;
+    const was_reset = MoveUndoLog.appendAndSave(ctx.arena, ctx.io, log_path, undo_files) catch false;
     if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
 }
 
 pub fn undoMove(ctx: *Context) !void {
-    const log_path = try util.UndoLog.logPath(ctx.arena, "move-undo.zon");
-    const entries = MoveUndoLog.read(ctx.arena, log_path) catch |err| switch (err) {
+    const log_path = try util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon");
+    const entries = MoveUndoLog.read(ctx.arena, ctx.io, log_path) catch |err| switch (err) {
         error.UndoLogCorrupt => {
-            try MoveUndoLog.write(log_path, &.{});
+            try MoveUndoLog.write(ctx.io, log_path, &.{});
             util.log("warning: undo history was corrupt and has been reset", .{});
             util.log("nothing to undo", .{});
             return;
@@ -402,11 +389,12 @@ pub fn undoMove(ctx: *Context) !void {
     }
 
     // Remove the entry from the log only after successful undo.
-    try MoveUndoLog.write(log_path, entries[0 .. entries.len - 1]);
+    try MoveUndoLog.write(ctx.io, log_path, entries[0 .. entries.len - 1]);
 }
 
 const Context = struct {
     arena: Allocator,
+    io: std.Io,
     reporter: Reporter,
     cwd: WorkDir,
 
@@ -425,15 +413,16 @@ const Context = struct {
         .setPositionalListFn = FlagParser.autoSetPositionalList(Context, "flag_parser", "positionals"),
     },
 
-    pub fn init(arena: Allocator) !Context {
+    pub fn init(arena: Allocator, process: std.process.Init) !Context {
         const reporter = Reporter.init(arena);
-        const work_dir = WorkDir.cwd();
+        const work_dir = WorkDir.cwd(process.io, process.environ_map);
         var result: Context = .{
             .arena = arena,
+            .io = process.io,
             .cwd = work_dir,
             .reporter = reporter,
         };
-        try result.flag_parser.parseProcessArgs(arena);
+        try result.flag_parser.parseProcessArgs(arena, process.minimal.args);
         return result;
     }
 

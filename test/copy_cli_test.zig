@@ -3,6 +3,7 @@ const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
 const util = @import("test_util.zig");
+const io = util.io;
 
 /// Resolve the copy binary to an absolute path once and cache it.
 var resolved_path_buf: [fs.max_path_bytes]u8 = undefined;
@@ -10,17 +11,17 @@ var resolved_path_len: ?usize = null;
 
 fn getCopyExePath() []const u8 {
     if (resolved_path_len) |len| return resolved_path_buf[0..len];
-    const result = fs.cwd().realpath(test_config.copy_exe_path, &resolved_path_buf) catch
+    const result = util.realpath(test_config.copy_exe_path, &resolved_path_buf) catch
         @panic("failed to resolve copy binary path");
     resolved_path_len = result.len;
     return result;
 }
 
-fn runCopy(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
+fn runCopy(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
     return util.runBinary(getCopyExePath(), cwd_dir, args);
 }
 
-fn runCopyWithEnv(cwd_dir: fs.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
+fn runCopyWithEnv(cwd_dir: std.Io.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
     return util.runBinaryWithEnv(getCopyExePath(), cwd_dir, args, env_overrides);
 }
 
@@ -154,14 +155,14 @@ test "merge follows dest symlink to directory" {
     defer tmp.cleanup();
 
     // create real dest dir with an existing file
-    try tmp.dir.makeDir("realdir");
+    try tmp.dir.createDir(io, "realdir", .default_dir);
     try util.writeFile(tmp.dir, "realdir/existing.txt", "existing");
 
     // create a symlink pointing to realdir
-    try tmp.dir.symLink("realdir", "linkdir", .{});
+    try tmp.dir.symLink(io, "realdir", "linkdir", .{});
 
     // create source dir with a new file
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/newfile.txt", "new content");
 
     // merge srcdir into linkdir (should follow symlink to realdir)
@@ -209,10 +210,10 @@ test "dir copy with --dir flag" {
     defer tmp.cleanup();
 
     // create source directory with files
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/a.txt", "file a");
     try util.writeFile(tmp.dir, "srcdir/b.txt", "file b");
-    try tmp.dir.makeDir("srcdir/sub");
+    try tmp.dir.createDir(io, "srcdir/sub", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/sub/c.txt", "file c");
 
     const result = runCopy(tmp.dir, &.{ "-d", "srcdir", "destdir" });
@@ -241,7 +242,7 @@ test "copy multiple files into directory" {
 
     try util.writeFile(tmp.dir, "one.txt", "1");
     try util.writeFile(tmp.dir, "two.txt", "2");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runCopy(tmp.dir, &.{ "one.txt", "two.txt", "dest/" });
     defer result.deinit();
@@ -261,7 +262,7 @@ test "existing directory dest without slash errors in no-clobber mode" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "src.txt", "hello");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runCopy(tmp.dir, &.{ "src.txt", "dest" });
     defer result.deinit();
@@ -279,7 +280,7 @@ test "backup clobber handles dangling backup symlink path" {
 
     try util.writeFile(tmp.dir, "src.txt", "new content");
     try util.writeFile(tmp.dir, "dest.txt", "old content");
-    try tmp.dir.symLink("missing-target.txt", "dest.txt.backup~", .{});
+    try tmp.dir.symLink(io, "missing-target.txt", "dest.txt.backup~", .{});
 
     const result = runCopy(tmp.dir, &.{ "--backup", "src.txt", "dest.txt" });
     defer result.deinit();
@@ -302,8 +303,8 @@ test "trash clobber moves existing dest into isolated trash dir" {
 
     try util.writeFile(tmp.dir, "src.txt", "new content");
     try util.writeFile(tmp.dir, "dest.txt", "old content");
-    try tmp.dir.makePath("tmp_trash/files");
-    try tmp.dir.makePath("tmp_trash/info");
+    try tmp.dir.createDirPath(io, "tmp_trash/files");
+    try tmp.dir.createDirPath(io, "tmp_trash/info");
 
     const result = runCopyWithEnv(
         tmp.dir,
@@ -332,14 +333,14 @@ test "copying symlink copies link target path" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "target.txt", "target body");
-    try tmp.dir.symLink("target.txt", "link.txt", .{});
+    try tmp.dir.symLink(io, "target.txt", "link.txt", .{});
 
     const result = runCopy(tmp.dir, &.{ "link.txt", "copied_link.txt" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
 
     var link_buffer: [fs.max_path_bytes]u8 = undefined;
-    const link_target = try tmp.dir.readLink("copied_link.txt", &link_buffer);
+    const link_target = try util.readLink(tmp.dir, "copied_link.txt", &link_buffer);
     try testing.expectEqualStrings("target.txt", link_target);
 }
 
@@ -347,7 +348,7 @@ test "copy without required flags for dir src fails" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/file.txt", "data");
 
     // trying to copy a directory without --dir or --merge should error
@@ -367,12 +368,12 @@ test "merge mode file onto existing dir errors without clobber" {
     defer tmp.cleanup();
 
     // Source: srcdir/conflict is a regular file.
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/conflict", "I am a file");
 
     // Destination already has destdir/srcdir/conflict as a directory.
     // This creates a file-on-dir conflict at the merge destination.
-    try tmp.dir.makePath("destdir/srcdir/conflict");
+    try tmp.dir.createDirPath(io, "destdir/srcdir/conflict");
     try util.writeFile(tmp.dir, "destdir/srcdir/conflict/keep.txt", "keep me");
 
     const result = runCopy(tmp.dir, &.{ "-m", "srcdir", "destdir/" });
@@ -391,13 +392,13 @@ test "merge mode dir-on-dir preserves destination directory" {
     defer tmp.cleanup();
 
     // Source: srcdir/sub/new.txt
-    try tmp.dir.makeDir("srcdir");
-    try tmp.dir.makeDir("srcdir/sub");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
+    try tmp.dir.createDir(io, "srcdir/sub", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/sub/new.txt", "new");
 
     // Destination already has destdir/srcdir/sub/old.txt.
     // The dir-on-dir merge should preserve destdir/srcdir/sub/ and add new.txt.
-    try tmp.dir.makePath("destdir/srcdir/sub");
+    try tmp.dir.createDirPath(io, "destdir/srcdir/sub");
     try util.writeFile(tmp.dir, "destdir/srcdir/sub/old.txt", "old");
 
     const result = runCopy(tmp.dir, &.{ "-m", "srcdir", "destdir/" });
@@ -421,21 +422,21 @@ test "copy src not found error" {
     const result = runCopy(tmp.dir, &.{ "nonexistent.txt", "dest.txt" });
     defer result.deinit();
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "src file not found") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "src not found") != null);
 }
 
 // ============================================================================
 // Undo helpers
 // ============================================================================
-fn runCopyIsolated(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
-    const cwd_abs = cwd_dir.realpathAlloc(testing.allocator, ".") catch @panic("failed to resolve cwd path");
+fn runCopyIsolated(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
+    const cwd_abs = util.realpathAlloc(cwd_dir) catch @panic("failed to resolve cwd path");
     defer testing.allocator.free(cwd_abs);
     const xdg_cache = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-cache", .{cwd_abs}) catch @panic("OOM");
     defer testing.allocator.free(xdg_cache);
     const xdg_data = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-data", .{cwd_abs}) catch @panic("OOM");
     defer testing.allocator.free(xdg_data);
-    cwd_dir.makePath(".xdg-data/Trash/files") catch {};
-    cwd_dir.makePath(".xdg-data/Trash/info") catch {};
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/files") catch {};
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/info") catch {};
     return runCopyWithEnv(cwd_dir, args, &.{
         .{ .key = "HOME", .value = cwd_abs },
         .{ .key = "XDG_CACHE_HOME", .value = xdg_cache },
@@ -487,7 +488,7 @@ test "undo removes recursively copied directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/a.txt", "aaa");
 
     const copy_result = runCopyIsolated(tmp.dir, &.{ "-d", "srcdir", "destdir" });

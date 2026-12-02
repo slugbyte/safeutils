@@ -1,6 +1,5 @@
 const std = @import("std");
 const util = @import("../root.zig");
-const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 const WorkDir = util.WorkDir;
@@ -21,10 +20,10 @@ pub const ClobberInfo = struct {
 
 /// Compute the trashinfo path for a trash file using default trash path resolution.
 pub fn trashinfoPathFor(allocator: Allocator, cwd: WorkDir, trash_path: []const u8) ![]const u8 {
-    if (builtin.os.tag != .linux) return "";
-    const trash_paths = try util.trash_paths.resolve(allocator, .{});
-    const info_dir = trash_paths.info_dir orelse return "";
-    const info_path = try util.trashinfo.filepathAt(allocator, info_dir, std.fs.path.basename(trash_path));
+    const trash_paths = try util.trash_paths.resolve(allocator, cwd.environ, .{});
+    const info_path = try util.trashinfo.filepathAt(allocator, trash_paths.info_dir, std.fs.path.basename(trash_path));
+    // not every trashed item gets a .trashinfo (macOS: items on other volumes)
+    if (try cwd.statNoFollow(info_path) == null) return "";
     return try cwd.realpathZ(allocator, info_path);
 }
 
@@ -52,15 +51,15 @@ pub fn preflight(cwd: WorkDir, info: ClobberInfo) !?[]const u8 {
 pub fn execute(cwd: WorkDir, dest_path: []const u8, info: ClobberInfo) !void {
     if (info.clobber_trash_path.len > 0) {
         try cwd.move(info.clobber_trash_path, dest_path);
-        if (builtin.os.tag == .linux and info.clobber_trashinfo_path.len > 0) {
-            cwd.dir.deleteFile(info.clobber_trashinfo_path) catch {};
+        if (info.clobber_trashinfo_path.len > 0) {
+            cwd.dir.deleteFile(cwd.io, info.clobber_trashinfo_path) catch {};
         }
     } else if (info.clobber_backup_path.len > 0) {
         try cwd.move(info.clobber_backup_path, dest_path);
         if (info.clobber_backup_trash_path.len > 0) {
             try cwd.move(info.clobber_backup_trash_path, info.clobber_backup_path);
-            if (builtin.os.tag == .linux and info.clobber_backup_trashinfo_path.len > 0) {
-                cwd.dir.deleteFile(info.clobber_backup_trashinfo_path) catch {};
+            if (info.clobber_backup_trashinfo_path.len > 0) {
+                cwd.dir.deleteFile(cwd.io, info.clobber_backup_trashinfo_path) catch {};
             }
         }
     }

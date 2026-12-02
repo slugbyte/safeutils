@@ -3,6 +3,7 @@ const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
 const util = @import("test_util.zig");
+const io = util.io;
 
 /// Resolve the trash binary to an absolute path once and cache it.
 var resolved_path_buf: [fs.max_path_bytes]u8 = undefined;
@@ -10,45 +11,25 @@ var resolved_path_len: ?usize = null;
 
 fn getTrashExePath() []const u8 {
     if (resolved_path_len) |len| return resolved_path_buf[0..len];
-    const result = fs.cwd().realpath(test_config.trash_exe_path, &resolved_path_buf) catch
+    const result = util.realpath(test_config.trash_exe_path, &resolved_path_buf) catch
         @panic("failed to resolve trash binary path");
     resolved_path_len = result.len;
     return result;
 }
 
-fn runTrash(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
+fn runTrash(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
     return util.runBinaryWithIsolatedTrash(getTrashExePath(), cwd_dir, args);
 }
 
-fn runTrashWithEnv(cwd_dir: fs.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
+fn runTrashWithEnv(cwd_dir: std.Io.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
     return util.runBinaryWithEnv(getTrashExePath(), cwd_dir, args, env_overrides);
 }
 
-fn runTrashViaScript(cwd_dir: fs.Dir, shell_command: []const u8) !util.CliResult {
+fn runTrashViaScript(cwd_dir: std.Io.Dir, shell_command: []const u8) !util.CliResult {
     const argv = [_][]const u8{ "script", "-qfec", shell_command, "/dev/null" };
-    var child = std.process.Child.init(&argv, testing.allocator);
-    child.cwd_dir = cwd_dir;
-    child.stderr_behavior = .Pipe;
-    child.stdout_behavior = .Pipe;
-
-    child.spawn() catch |err| switch (err) {
+    return util.runArgv(&argv, cwd_dir, null) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
-    };
-
-    var stdout: std.ArrayList(u8) = .empty;
-    var stderr: std.ArrayList(u8) = .empty;
-    try child.collectOutput(testing.allocator, &stdout, &stderr, 64 * 1024);
-    const term = try child.wait();
-
-    const code: ?u8 = switch (term) {
-        .Exited => |c| c,
-        else => null,
-    };
-    return .{
-        .stderr = try stderr.toOwnedSlice(testing.allocator),
-        .stdout = try stdout.toOwnedSlice(testing.allocator),
-        .code = code,
     };
 }
 
@@ -79,7 +60,7 @@ test "TEST: trash directory removes dir from cwd" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("mydir");
+    try tmp.dir.createDir(io, "mydir", .default_dir);
     try util.writeFile(tmp.dir, "mydir/file.txt", "inside dir");
 
     const result = runTrash(tmp.dir, &.{"mydir"});
@@ -224,7 +205,7 @@ test "TEST: trash mix of existing and nonexistent files" {
     try testing.expect(!util.fileExists(tmp.dir, "exists.txt"));
 
     // stderr should mention the missing file
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "file not found: nope.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "file not found: (nope.txt)") != null);
 }
 
 // ============================================================================
@@ -237,7 +218,7 @@ test "TEST: unknown flag produces error" {
     const result = runTrash(tmp.dir, &.{"--bogus"});
     defer result.deinit();
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "unknown long flag: --bogus") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "unknown flag: --bogus") != null);
 }
 
 test "TEST: cli trash dir overrides destination and writes trashinfo" {
@@ -247,8 +228,8 @@ test "TEST: cli trash dir overrides destination and writes trashinfo" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "hello.txt", "hello world");
-    try tmp.dir.makePath("custom/files");
-    try tmp.dir.makePath("custom/info");
+    try tmp.dir.createDirPath(io, "custom/files");
+    try tmp.dir.createDirPath(io, "custom/info");
 
     const result = runTrash(tmp.dir, &.{
         "--trash-dir",
@@ -278,10 +259,10 @@ test "TEST: cli trash dir overrides env trash dir" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "world.txt", "world data");
-    try tmp.dir.makePath("env/files");
-    try tmp.dir.makePath("env/info");
-    try tmp.dir.makePath("cli/files");
-    try tmp.dir.makePath("cli/info");
+    try tmp.dir.createDirPath(io, "env/files");
+    try tmp.dir.createDirPath(io, "env/info");
+    try tmp.dir.createDirPath(io, "cli/files");
+    try tmp.dir.createDirPath(io, "cli/info");
 
     const result = runTrashWithEnv(
         tmp.dir,
@@ -313,8 +294,8 @@ test "TEST: env trash dir override controls trash destination" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "envonly.txt", "env only");
-    try tmp.dir.makePath("env/files");
-    try tmp.dir.makePath("env/info");
+    try tmp.dir.createDirPath(io, "env/files");
+    try tmp.dir.createDirPath(io, "env/info");
 
     const result = runTrashWithEnv(
         tmp.dir,
@@ -338,8 +319,8 @@ test "TEST: env trash dir derives info sibling when info env missing" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "derived.txt", "derive info dir");
-    try tmp.dir.makePath("custom/files");
-    try tmp.dir.makePath("custom/info");
+    try tmp.dir.createDirPath(io, "custom/files");
+    try tmp.dir.createDirPath(io, "custom/info");
 
     const result = runTrashWithEnv(
         tmp.dir,
@@ -393,8 +374,6 @@ test "TEST: missing --trash-info-dir value errors" {
 }
 
 test "TEST: revert restores file and removes trashinfo" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -411,12 +390,10 @@ test "TEST: revert restores file and removes trashinfo" {
     const restored = try util.readFile(tmp.dir, "restore.txt");
     defer testing.allocator.free(restored);
     try testing.expectEqualStrings("restore me", restored);
-    try testing.expect(!util.fileExists(tmp.dir, ".xdg-data/Trash/info/restore.txt.trashinfo"));
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/restore.txt.trashinfo"));
 }
 
 test "TEST: fetch restores file into cwd and removes trashinfo" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -433,17 +410,15 @@ test "TEST: fetch restores file into cwd and removes trashinfo" {
     const fetched = try util.readFile(tmp.dir, "fetchme.txt");
     defer testing.allocator.free(fetched);
     try testing.expectEqualStrings("fetch me", fetched);
-    try testing.expect(!util.fileExists(tmp.dir, ".xdg-data/Trash/info/fetchme.txt.trashinfo"));
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/fetchme.txt.trashinfo"));
 }
 
 test "TEST: revert restores broken symlink" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     // Create a broken symlink and trash it.
-    try tmp.dir.symLink("nonexistent_target", "broken.link", .{});
+    try tmp.dir.symLink(io, "nonexistent_target", "broken.link", .{});
 
     const trash_result = runTrash(tmp.dir, &.{"broken.link"});
     defer trash_result.deinit();
@@ -457,13 +432,11 @@ test "TEST: revert restores broken symlink" {
 
     // The symlink should be restored and still point at the original target.
     var link_buffer: [fs.max_path_bytes]u8 = undefined;
-    const link_target = try tmp.dir.readLink("broken.link", &link_buffer);
+    const link_target = try util.readLink(tmp.dir, "broken.link", &link_buffer);
     try testing.expectEqualStrings("nonexistent_target", link_target);
 }
 
 test "TEST: revert fails when dest already exists" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -488,8 +461,6 @@ test "TEST: revert fails when dest already exists" {
 }
 
 test "TEST: fetch fails when dest already exists in cwd" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -514,13 +485,11 @@ test "TEST: fetch fails when dest already exists in cwd" {
 }
 
 test "TEST: revert errors when trashinfo is missing" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("custom/files");
-    try tmp.dir.makePath("custom/info");
+    try tmp.dir.createDirPath(io, "custom/files");
+    try tmp.dir.createDirPath(io, "custom/info");
     try util.writeFile(tmp.dir, "custom/files/lost.txt", "lost");
 
     const result = runTrash(tmp.dir, &.{
@@ -534,17 +503,15 @@ test "TEST: revert errors when trashinfo is missing" {
     defer result.deinit();
 
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "could not find trashinfo file") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "trashinfo file not found") != null);
 }
 
 test "TEST: revert errors when trash file is missing" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("custom/files");
-    try tmp.dir.makePath("custom/info");
+    try tmp.dir.createDirPath(io, "custom/files");
+    try tmp.dir.createDirPath(io, "custom/info");
     try util.writeFile(tmp.dir, "custom/info/lost2.txt.trashinfo", "[Trash Info]\nPath=/tmp/example\n");
 
     const result = runTrash(tmp.dir, &.{
@@ -558,15 +525,13 @@ test "TEST: revert errors when trash file is missing" {
     defer result.deinit();
 
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "could not find trash file") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "trash file not found") != null);
 }
 
 // ============================================================================
 // Flag validation
 // ============================================================================
 test "TEST: mutually exclusive mode flags produce error" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -602,24 +567,20 @@ test "TEST: fetch fzf oversized output returns clear error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath(".local/share/Trash/files");
-    try tmp.dir.makePath(".local/share/Trash/info");
+    try tmp.dir.createDirPath(io, ".local/share/Trash/files");
+    try tmp.dir.createDirPath(io, ".local/share/Trash/info");
 
-    {
-        const fzf = try tmp.dir.createFile("fzf", .{ .mode = 0o755 });
-        defer fzf.close();
-        try fzf.writeAll(
-            \\#!/bin/sh
-            \\i=0
-            \\while [ $i -lt 20000 ]; do
-            \\  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
-            \\  i=$((i+1))
-            \\done
-            \\exit 0
-        );
-    }
+    try util.writeExecutable(tmp.dir, "fzf",
+        \\#!/bin/sh
+        \\i=0
+        \\while [ $i -lt 20000 ]; do
+        \\  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+        \\  i=$((i+1))
+        \\done
+        \\exit 0
+    );
 
-    const tmp_abs = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_abs = try util.realpathAlloc(tmp.dir);
     defer testing.allocator.free(tmp_abs);
     const shell_command = try std.fmt.allocPrint(
         testing.allocator,
@@ -644,8 +605,6 @@ test "TEST: fetch fzf oversized output returns clear error" {
 // --undo: basic undo restores trashed file
 // ============================================================================
 test "TEST: undo restores a single trashed file" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -665,8 +624,8 @@ test "TEST: undo restores a single trashed file" {
     try testing.expectEqualStrings("undo data", content);
 
     // Trash file and trashinfo should be cleaned up.
-    try testing.expect(!util.fileExists(tmp.dir, ".xdg-data/Trash/files/undo_me.txt"));
-    try testing.expect(!util.fileExists(tmp.dir, ".xdg-data/Trash/info/undo_me.txt.trashinfo"));
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_files_dir ++ "/undo_me.txt"));
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/undo_me.txt.trashinfo"));
 }
 
 // ============================================================================
@@ -686,8 +645,6 @@ test "TEST: undo with empty log prints nothing to undo" {
 // --undo: undo multiple files from a single trash command
 // ============================================================================
 test "TEST: undo restores all files from one trash operation" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -715,8 +672,6 @@ test "TEST: undo restores all files from one trash operation" {
 // --undo: conflict when original path already exists
 // ============================================================================
 test "TEST: undo fails when original path already exists" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -739,12 +694,10 @@ test "TEST: undo fails when original path already exists" {
 // --undo: parent directory missing
 // ============================================================================
 test "TEST: undo fails when parent directory is missing" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("subdir");
+    try tmp.dir.createDir(io, "subdir", .default_dir);
     try util.writeFile(tmp.dir, "subdir/deep.txt", "deep");
 
     const trash_result = runTrash(tmp.dir, &.{"subdir/deep.txt"});
@@ -752,7 +705,7 @@ test "TEST: undo fails when parent directory is missing" {
     try testing.expectEqual(@as(?u8, 0), trash_result.code);
 
     // Remove the parent directory.
-    try tmp.dir.deleteDir("subdir");
+    try tmp.dir.deleteDir(io, "subdir");
 
     const undo_result = runTrash(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
@@ -764,8 +717,6 @@ test "TEST: undo fails when parent directory is missing" {
 // --undo: mutually exclusive with --revert
 // ============================================================================
 test "TEST: undo is mutually exclusive with other mode flags" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -779,8 +730,6 @@ test "TEST: undo is mutually exclusive with other mode flags" {
 // --undo: short flag -u works
 // ============================================================================
 test "TEST: short flag -u works for undo" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -803,8 +752,6 @@ test "TEST: short flag -u works for undo" {
 // --undo: only undoes the most recent operation
 // ============================================================================
 test "TEST: undo only undoes the most recent trash operation" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -853,12 +800,10 @@ test "TEST: failed trash does not write undo entry" {
 // --undo: undo directory
 // ============================================================================
 test "TEST: undo restores a trashed directory" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("mydir");
+    try tmp.dir.createDir(io, "mydir", .default_dir);
     try util.writeFile(tmp.dir, "mydir/inner.txt", "inner");
 
     const trash_result = runTrash(tmp.dir, &.{"mydir"});
@@ -873,4 +818,154 @@ test "TEST: undo restores a trashed directory" {
     const content = try util.readFile(tmp.dir, "mydir/inner.txt");
     defer testing.allocator.free(content);
     try testing.expectEqualStrings("inner", content);
+}
+
+// ============================================================================
+// macOS: .trashinfo lives in $XDG_CACHE_HOME/safeutils/trash
+// ============================================================================
+test "TEST: macos writes trashinfo with inode to safeutils cache dir" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "info.txt", "info");
+
+    const trash_result = runTrash(tmp.dir, &.{"info.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    const trashinfo = try util.readFile(tmp.dir, ".xdg-cache/safeutils/trash/info.txt.trashinfo");
+    defer testing.allocator.free(trashinfo);
+    try testing.expect(std.mem.startsWith(u8, trashinfo, "[Trash Info]\nPath=/"));
+    try testing.expect(std.mem.indexOf(u8, trashinfo, "/info.txt\nX-Safeutils-Inode=") != null);
+}
+
+test "TEST: macos revert refuses stale trashinfo" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "stale.txt", "mine");
+
+    const trash_result = runTrash(tmp.dir, &.{"stale.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    // Simulate Finder emptying the trash, then trashing an unrelated item with the same name.
+    try tmp.dir.deleteFile(io, ".Trash/stale.txt");
+    try util.writeFile(tmp.dir, ".Trash/stale.txt", "someone else");
+
+    const revert_result = runTrash(tmp.dir, &.{ "--revert", "stale.txt" });
+    defer revert_result.deinit();
+    try testing.expect(revert_result.code != null and revert_result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, revert_result.stderr, "trashinfo is stale") != null);
+    try testing.expect(!util.fileExists(tmp.dir, "stale.txt"));
+}
+
+// ============================================================================
+// --prune
+// ============================================================================
+test "TEST: prune deletes trashinfo whose trash file is gone and keeps the rest" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "keep.txt", "keep");
+    try util.writeFile(tmp.dir, "gone.txt", "gone");
+
+    const trash_result = runTrash(tmp.dir, &.{ "keep.txt", "gone.txt" });
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    // Simulate the trash file being removed outside safeutils (emptied / put back).
+    try tmp.dir.deleteFile(io, util.trash_files_dir ++ "/gone.txt");
+    // Unrelated files in the info dir are left alone.
+    try util.writeFile(tmp.dir, util.trash_info_dir ++ "/notes.txt", "not a trashinfo");
+
+    const prune_result = runTrash(tmp.dir, &.{"--prune"});
+    defer prune_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), prune_result.code);
+    try testing.expect(std.mem.indexOf(u8, prune_result.stderr, "pruned: gone.txt.trashinfo") != null);
+    try testing.expect(std.mem.indexOf(u8, prune_result.stderr, "pruned 1 trashinfo files") != null);
+
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/gone.txt.trashinfo"));
+    try testing.expect(util.fileExists(tmp.dir, util.trash_info_dir ++ "/keep.txt.trashinfo"));
+    try testing.expect(util.fileExists(tmp.dir, util.trash_info_dir ++ "/notes.txt"));
+
+    // The surviving entry still reverts.
+    const revert_result = runTrash(tmp.dir, &.{ "--revert", "keep.txt" });
+    defer revert_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), revert_result.code);
+    try testing.expect(util.fileExists(tmp.dir, "keep.txt"));
+}
+
+test "TEST: prune --silent prints nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "quiet.txt", "quiet");
+    const trash_result = runTrash(tmp.dir, &.{"quiet.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+    try tmp.dir.deleteFile(io, util.trash_files_dir ++ "/quiet.txt");
+
+    const prune_result = runTrash(tmp.dir, &.{ "--prune", "--silent" });
+    defer prune_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), prune_result.code);
+    try testing.expect(std.mem.indexOf(u8, prune_result.stderr, "pruned") == null);
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/quiet.txt.trashinfo"));
+}
+
+test "TEST: prune with missing info dir succeeds" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const result = runTrash(tmp.dir, &.{ "--prune", "--trash-info-dir", "missing/info" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "pruned 0 trashinfo files") != null);
+    try testing.expect(!util.dirExists(tmp.dir, "missing"));
+}
+
+test "TEST: prune takes no arguments" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const result = runTrash(tmp.dir, &.{ "--prune", "a.txt" });
+    defer result.deinit();
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "--prune takes no arguments") != null);
+}
+
+test "TEST: prune is mutually exclusive with other mode flags" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const result = runTrash(tmp.dir, &.{ "--prune", "--undo" });
+    defer result.deinit();
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "mutually exclusive") != null);
+}
+
+test "TEST: macos prune deletes stale trashinfo but keeps the trash file" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "swap.txt", "mine");
+    const trash_result = runTrash(tmp.dir, &.{"swap.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    // Simulate Finder emptying the trash, then trashing an unrelated item with the same name.
+    try tmp.dir.deleteFile(io, ".Trash/swap.txt");
+    try util.writeFile(tmp.dir, ".Trash/swap.txt", "someone else");
+
+    const prune_result = runTrash(tmp.dir, &.{"--prune"});
+    defer prune_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), prune_result.code);
+    try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/swap.txt.trashinfo"));
+    try testing.expect(util.fileExists(tmp.dir, ".Trash/swap.txt"));
 }

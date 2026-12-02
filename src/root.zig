@@ -34,7 +34,7 @@ pub const ClobberStyle = enum(u8) {
 
     /// Higher priority wins. If both --trash and --backup are set, Backup wins.
     pub fn prioritySet(self: *ClobberStyle, value: ClobberStyle) void {
-        if (@intFromEnum(self.*) < @intFromEnum(value)) {
+        if (@backingInt(self.*) < @backingInt(value)) {
             self.* = value;
         }
     }
@@ -65,7 +65,9 @@ pub fn fmtZ(allocator: Allocator, comptime format: []const u8, arg: anytype) ![:
     return std.fmt.allocPrintSentinel(allocator, format, arg, 0);
 }
 pub const fmtBuf = std.fmt.bufPrint;
-pub const fmtBufZ = std.fmt.bufPrintZ;
+pub fn fmtBufZ(buffer: []u8, comptime format: []const u8, arg: anytype) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, format, arg, 0);
+}
 pub fn fmtBufTrunc(buffer: []u8, comptime format: []const u8, arg: anytype) []u8 {
     var w: std.Io.Writer = .fixed(buffer);
     w.print(format, arg) catch |err| switch (err) {
@@ -174,9 +176,9 @@ pub fn debugPrintPositionalList(positional_list: [][:0]const u8, header: []const
 /// prints all the fields in a struct that begin with `flag_`
 pub fn debugPrintFlagFields(comptime T: type, value: T) void {
     const info = @typeInfo(T);
-    inline for (info.@"struct".fields) |field| {
-        if (std.mem.startsWith(u8, field.name, "flag_") and std.mem.indexOf(u8, field.name, "parser") == null) {
-            std.debug.print("{s: <30} {any}\n", .{ field.name ++ ":", @field(value, field.name) });
+    inline for (info.@"struct".field_names) |field_name| {
+        if (std.mem.startsWith(u8, field_name, "flag_") and std.mem.indexOf(u8, field_name, "parser") == null) {
+            std.debug.print("{s: <30} {any}\n", .{ field_name ++ ":", @field(value, field_name) });
         }
     }
 }

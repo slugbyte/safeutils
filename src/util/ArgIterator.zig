@@ -9,27 +9,19 @@ pub const Error = error{
     ParseFailed,
 } || Allocator.Error;
 
-// inner: std.process.ArgIterator,
-args: []const [:0]u8,
+args: []const [:0]const u8,
 index: usize,
 
-pub fn init(args: []const [:0]u8) ArgIterator {
+pub fn init(args: []const [:0]const u8) ArgIterator {
     return .{
         .args = args,
         .index = 0,
     };
 }
 
-pub fn initProcessArgs(allocator: Allocator) !ArgIterator {
-    return .{
-        .args = try std.process.argsAlloc(allocator),
-        .index = 0,
-    };
-}
-
-pub fn deinit(self: *ArgIterator, allocator: Allocator) void {
-    std.process.argsFree(allocator, self.args);
-    self.* = undefined;
+/// `arena` must be an arena-style allocator, see `std.process.Args.toSlice`
+pub fn initProcessArgs(arena: Allocator, args: std.process.Args) !ArgIterator {
+    return init(try args.toSlice(arena));
 }
 
 pub inline fn reset(self: *ArgIterator) void {

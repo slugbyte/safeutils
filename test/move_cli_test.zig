@@ -3,6 +3,7 @@ const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
 const util = @import("test_util.zig");
+const io = util.io;
 
 /// Resolve the move binary to an absolute path once and cache it.
 var resolved_path_buf: [fs.max_path_bytes]u8 = undefined;
@@ -10,17 +11,17 @@ var resolved_path_len: ?usize = null;
 
 fn getMoveExePath() []const u8 {
     if (resolved_path_len) |len| return resolved_path_buf[0..len];
-    const result = fs.cwd().realpath(test_config.move_exe_path, &resolved_path_buf) catch
+    const result = util.realpath(test_config.move_exe_path, &resolved_path_buf) catch
         @panic("failed to resolve move binary path");
     resolved_path_len = result.len;
     return result;
 }
 
-fn runMove(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
+fn runMove(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
     return util.runBinary(getMoveExePath(), cwd_dir, args);
 }
 
-fn runMoveWithEnv(cwd_dir: fs.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
+fn runMoveWithEnv(cwd_dir: std.Io.Dir, args: []const []const u8, env_overrides: []const util.EnvVar) util.CliResult {
     return util.runBinaryWithEnv(getMoveExePath(), cwd_dir, args, env_overrides);
 }
 
@@ -54,7 +55,7 @@ test "move file into directory with trailing slash" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "file.txt", "into dir");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "file.txt", "dest/" });
     defer result.deinit();
@@ -75,7 +76,7 @@ test "move multiple files into directory" {
 
     try util.writeFile(tmp.dir, "a.txt", "aaa");
     try util.writeFile(tmp.dir, "b.txt", "bbb");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "a.txt", "b.txt", "dest/" });
     defer result.deinit();
@@ -100,7 +101,7 @@ test "rename flag renames file in same directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("sub");
+    try tmp.dir.createDir(io, "sub", .default_dir);
     try util.writeFile(tmp.dir, "sub/old.txt", "rename me");
 
     const result = runMove(tmp.dir, &.{ "--rename", "sub/old.txt", "new.txt" });
@@ -122,7 +123,7 @@ test "rename flag with multiple sources errors" {
 
     try util.writeFile(tmp.dir, "a.txt", "a");
     try util.writeFile(tmp.dir, "b.txt", "b");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "--rename", "a.txt", "b.txt", "dest/" });
     defer result.deinit();
@@ -174,7 +175,7 @@ test "silent flag suppresses multi-move summary" {
 
     try util.writeFile(tmp.dir, "x.txt", "x");
     try util.writeFile(tmp.dir, "y.txt", "y");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "-s", "x.txt", "y.txt", "dest/" });
     defer result.deinit();
@@ -266,19 +267,19 @@ test "dangling symlink source can be moved" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "target.txt", "target");
-    try tmp.dir.symLink("target.txt", "dangling.link", .{});
-    try tmp.dir.deleteFile("target.txt");
+    try tmp.dir.symLink(io, "target.txt", "dangling.link", .{});
+    try tmp.dir.deleteFile(io, "target.txt");
 
     const result = runMove(tmp.dir, &.{ "dangling.link", "moved.link" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
 
     var old_link_buffer: [fs.max_path_bytes]u8 = undefined;
-    const old_link = tmp.dir.readLink("dangling.link", &old_link_buffer) catch null;
+    const old_link = util.readLink(tmp.dir, "dangling.link", &old_link_buffer) catch null;
     try testing.expect(old_link == null);
 
     var new_link_buffer: [fs.max_path_bytes]u8 = undefined;
-    const new_link = try tmp.dir.readLink("moved.link", &new_link_buffer);
+    const new_link = try util.readLink(tmp.dir, "moved.link", &new_link_buffer);
     try testing.expectEqualStrings("target.txt", new_link);
 }
 
@@ -288,7 +289,7 @@ test "backup clobber handles broken destination symlink" {
 
     try util.writeFile(tmp.dir, "src.txt", "new content");
     // Create a broken symlink at dest.txt.
-    try tmp.dir.symLink("nonexistent_target", "dest.txt", .{});
+    try tmp.dir.symLink(io, "nonexistent_target", "dest.txt", .{});
 
     const result = runMove(tmp.dir, &.{ "--backup", "src.txt", "dest.txt" });
     defer result.deinit();
@@ -302,7 +303,7 @@ test "backup clobber handles broken destination symlink" {
 
     // The broken symlink should have been backed up.
     var link_buffer: [fs.max_path_bytes]u8 = undefined;
-    const backup_link = try tmp.dir.readLink("dest.txt.backup~", &link_buffer);
+    const backup_link = try util.readLink(tmp.dir, "dest.txt.backup~", &link_buffer);
     try testing.expectEqualStrings("nonexistent_target", backup_link);
 }
 
@@ -314,8 +315,8 @@ test "trash clobber moves existing dest into isolated trash dir" {
 
     try util.writeFile(tmp.dir, "src.txt", "new content");
     try util.writeFile(tmp.dir, "dest.txt", "old content");
-    try tmp.dir.makePath("tmp_trash/files");
-    try tmp.dir.makePath("tmp_trash/info");
+    try tmp.dir.createDirPath(io, "tmp_trash/files");
+    try tmp.dir.createDirPath(io, "tmp_trash/info");
 
     const result = runMoveWithEnv(
         tmp.dir,
@@ -344,13 +345,13 @@ test "multi-source precheck failure prevents all moves" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "a.txt", "aaa");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "a.txt", "missing.txt", "dest/" });
     defer result.deinit();
 
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "src path not found") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "src not found") != null);
     try testing.expect(util.fileExists(tmp.dir, "a.txt"));
     try testing.expect(!util.fileExists(tmp.dir, "dest/a.txt"));
 }
@@ -420,7 +421,7 @@ test "rename with slash in dest errors about slash not remove" {
     defer tmp.cleanup();
 
     try util.writeFile(tmp.dir, "file.txt", "data");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     // --rename with dest containing / should error about the slash
     const result = runMove(tmp.dir, &.{ "--rename", "file.txt", "dest/" });
@@ -456,7 +457,7 @@ test "multi-source bare directory dest without trailing slash fails" {
 
     try util.writeFile(tmp.dir, "a.txt", "aaa");
     try util.writeFile(tmp.dir, "b.txt", "bbb");
-    try tmp.dir.makeDir("out");
+    try tmp.dir.createDir(io, "out", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "a.txt", "b.txt", "out" });
     defer result.deinit();
@@ -474,7 +475,7 @@ test "multi-source bare directory dest with clobber flag still fails" {
 
     try util.writeFile(tmp.dir, "a.txt", "aaa");
     try util.writeFile(tmp.dir, "b.txt", "bbb");
-    try tmp.dir.makeDir("out");
+    try tmp.dir.createDir(io, "out", .default_dir);
 
     const result = runMove(tmp.dir, &.{ "--backup", "a.txt", "b.txt", "out" });
     defer result.deinit();
@@ -511,7 +512,7 @@ test "move directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makeDir("srcdir");
+    try tmp.dir.createDir(io, "srcdir", .default_dir);
     try util.writeFile(tmp.dir, "srcdir/file.txt", "dir content");
 
     const result = runMove(tmp.dir, &.{ "srcdir", "destdir" });
@@ -528,15 +529,15 @@ test "move directory" {
 // ============================================================================
 // Undo helpers
 // ============================================================================
-fn runMoveIsolated(cwd_dir: fs.Dir, args: []const []const u8) util.CliResult {
-    const cwd_abs = cwd_dir.realpathAlloc(testing.allocator, ".") catch @panic("failed to resolve cwd path");
+fn runMoveIsolated(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
+    const cwd_abs = util.realpathAlloc(cwd_dir) catch @panic("failed to resolve cwd path");
     defer testing.allocator.free(cwd_abs);
     const xdg_cache = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-cache", .{cwd_abs}) catch @panic("OOM");
     defer testing.allocator.free(xdg_cache);
     const xdg_data = std.fmt.allocPrint(testing.allocator, "{s}/.xdg-data", .{cwd_abs}) catch @panic("OOM");
     defer testing.allocator.free(xdg_data);
-    cwd_dir.makePath(".xdg-data/Trash/files") catch {};
-    cwd_dir.makePath(".xdg-data/Trash/info") catch {};
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/files") catch {};
+    cwd_dir.createDirPath(io, ".xdg-data/Trash/info") catch {};
     return runMoveWithEnv(cwd_dir, args, &.{
         .{ .key = "HOME", .value = cwd_abs },
         .{ .key = "XDG_CACHE_HOME", .value = xdg_cache },
@@ -632,7 +633,7 @@ test "undo fails when original location is occupied" {
     const undo_result = runMoveIsolated(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
     try testing.expect(undo_result.code != null and undo_result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "original location occupied") != null);
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "original path already exists") != null);
 }
 
 // ============================================================================
@@ -644,7 +645,7 @@ test "undo restores all files from multi-move" {
 
     try util.writeFile(tmp.dir, "a.txt", "aaa");
     try util.writeFile(tmp.dir, "b.txt", "bbb");
-    try tmp.dir.makeDir("dest");
+    try tmp.dir.createDir(io, "dest", .default_dir);
 
     const move_result = runMoveIsolated(tmp.dir, &.{ "a.txt", "b.txt", "dest/" });
     defer move_result.deinit();

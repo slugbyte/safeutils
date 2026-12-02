@@ -1,37 +1,18 @@
 const std = @import("std");
-step: std.Build.Step,
 
-pub fn init(b: *std.Build) *@This() {
-    const result = b.allocator.create(@This()) catch @panic("OOM");
-    result.step = .init(.{
-        .id = .custom,
-        .name = "update readme",
-        .makeFn = make,
-        .owner = b,
-    });
-    return result;
-}
-
-pub fn make(b: *std.Build.Step, opt: std.Build.Step.MakeOptions) !void {
-    _ = opt;
-    const root_dir_path = b.owner.build_root.path.?;
-
-    var root_dir = try std.fs.openDirAbsolute(root_dir_path, .{});
-    defer root_dir.close();
-
-    var readme_file = try root_dir.createFile("README.md", .{});
-    defer readme_file.close();
-
-    var write_buffer: [1024]u8 = undefined;
-    var writer = readme_file.writer(&write_buffer);
-
+/// Regenerate README.md from each executable's help text whenever the install step runs.
+pub fn addUpdateStep(b: *std.Build) *std.Build.Step {
     const move_help_msg = @import("../exec/move.zig").help_msg;
     const trash_help_msg = @import("../exec/trash.zig").help_msg;
     const copy_help_msg = @import("../exec/copy.zig").help_msg;
     const repo_open_help_msg = @import("../exec/repo-open.zig").help_msg;
 
-    try writer.interface.print(README_CONTENT, .{ trash_help_msg, copy_help_msg, move_help_msg, repo_open_help_msg });
-    try writer.interface.flush();
+    const content = b.fmt(README_CONTENT, .{ trash_help_msg, copy_help_msg, move_help_msg, repo_open_help_msg });
+    const generated = b.addWriteFiles().add("README.md", content);
+
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(generated, "README.md");
+    return &update.step;
 }
 
 const README_CONTENT =
