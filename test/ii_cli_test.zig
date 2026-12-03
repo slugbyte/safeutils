@@ -1074,20 +1074,6 @@ test "duplicate releases in ii.re.zon are an error" {
     try expectContains(result.stderr, "ii.re.zon: tool is listed twice");
 }
 
-test "versions with leading zeros are refused" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const iso = try Isolated.init(tmp.dir);
-    defer iso.deinit();
-    try setupToolRepo(tmp.dir);
-
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r" }, "01.2.3\n1.2.3\nok\n");
-    defer result.deinit();
-    try expectSuccess(result);
-    try expectContains(result.stderr, "the version must look like 1.2.3 (no leading zeros)");
-    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 1.2.3: ok");
-}
-
 test "release flags: --set-version, --no-check, and the push hint" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1244,7 +1230,8 @@ test "conflicting and misplaced flags are errors" {
         .{ .args = &.{ "tool", "--no-check" }, .message = "--no-check goes with --release" },
         .{ .args = &.{ "tool", "--patch" }, .message = "--major, --minor, --patch, --set-version, and --desc go with --release" },
         .{ .args = &.{ "tool", "--desc", "x", "--dev" }, .message = "go with --release" },
-        .{ .args = &.{ "aa", "bb", "-r", "--patch" }, .message = "release one target at a time" },
+        .{ .args = &.{ "tool", "-r" }, .message = "--release needs --desc" },
+        .{ .args = &.{ "tool", "-r", "--minor" }, .message = "--release needs --desc" },
         .{ .args = &.{ "tool", "-r", "--desc", " " }, .message = "--desc can't be empty" },
         .{ .args = &.{ "tool", "-r", "--desc" }, .message = "--desc value missing" },
     };
@@ -1258,7 +1245,7 @@ test "conflicting and misplaced flags are errors" {
 
 // ---------------------------------------------------------------- release
 
-/// run ii with `input` on stdin (via a file, so prompts see a closed pipe after it)
+/// Run ii with `input` on stdin (via a file), so a test can show ii never reads it.
 fn runWithInput(iso: Isolated, cwd_dir: std.Io.Dir, args: []const []const u8, input: []const u8) !util.CliResult {
     try util.writeFile(cwd_dir, "input.txt", input);
     var argv: std.ArrayList([]const u8) = .empty;
@@ -1336,18 +1323,18 @@ fn setupRepoWithConfig(dir: std.Io.Dir, config: []const u8) !void {
     try commitAll(dir);
 }
 
-test "release prompts, commits, tags, builds with the commit, and installs" {
+test "release commits, tags, builds with the commit, and installs: --desc alone gives 0.1.0" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nfirst cut\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "first cut" }, "");
     defer result.deinit();
     try expectSuccess(result);
     try expectContains(result.stderr, "tool: no release yet");
-    try expectContains(result.stderr, "tool version [0.1.0]: ");
+    try expectContains(result.stderr, "tool version: 0.1.0\n");
     try expectContains(result.stderr, "tool: released 0.1.0");
 
     const release_file = try util.readFile(tmp.dir, "ii.re.zon");
@@ -1373,7 +1360,7 @@ test "release prompts, commits, tags, builds with the commit, and installs" {
     try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
 }
 
-test "release defaults to the next patch and re-asks for bad versions" {
+test "release with --desc and no version flag bumps the patch, and stdin is never read" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
@@ -1381,19 +1368,17 @@ test "release defaults to the next patch and re-asks for bad versions" {
     try setupToolRepo(tmp.dir);
     try writeRelease(tmp.dir, "1.2.3");
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r" }, "1.0.0\nabc\n\n\nfixes\n");
+    // Input that the old prompts would have used for a different version and desc.
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "fixes" }, "9.9.9\nwrong\n");
     defer result.deinit();
     try expectSuccess(result);
     try expectContains(result.stderr, "tool: last release 1.2.3 (26.01.02 03:04) 'release 1.2.3'");
-    try expectContains(result.stderr, "tool version [1.2.4]: ");
-    try expectContains(result.stderr, "the version must be greater than 1.2.3");
-    try expectContains(result.stderr, "the version must look like 1.2.3");
-    try expectContains(result.stderr, "a short description is needed");
+    try expectContains(result.stderr, "tool version: 1.2.4\n");
     try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 1.2.4: fixes");
     try testing.expect(try tagExists(tmp.dir, "tool-v1.2.4"));
 }
 
-test "release flags bump the version and set the desc without prompting" {
+test "release flags bump the version: --major, --minor, --patch from 1.2.3" {
     const cases = [_]struct { flag: []const u8, version: []const u8 }{
         .{ .flag = "--major", .version = "2.0.0" },
         .{ .flag = "--minor", .version = "1.3.0" },
@@ -1407,7 +1392,6 @@ test "release flags bump the version and set the desc without prompting" {
         try setupToolRepo(tmp.dir);
         try writeRelease(tmp.dir, "1.2.3");
 
-        // empty stdin: any prompt would fail
         const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", case.flag, "--desc", "no prompts" }, "");
         defer result.deinit();
         try expectSuccess(result);
@@ -1417,29 +1401,21 @@ test "release flags bump the version and set the desc without prompting" {
     }
 }
 
-test "a release flag given alone still prompts for the rest" {
+test "the first release is 0.1.0 whatever the bump flag" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    // no release yet: any bump gives 0.1.0
-    const minor = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--major" }, "asked\n");
-    defer minor.deinit();
-    try expectSuccess(minor);
-    try expectContains(minor.stderr, "tool version: 0.1.0\n");
-    try expectContains(minor.stderr, "tool desc: ");
-    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.0: asked");
-
-    const desc = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "given" }, "\n");
-    defer desc.deinit();
-    try expectSuccess(desc);
-    try expectContains(desc.stderr, "tool version [0.1.1]: ");
-    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.1: given");
+    const major = iso.run(tmp.dir, &.{ "tool", "-r", "--major", "--desc", "first" });
+    defer major.deinit();
+    try expectSuccess(major);
+    try expectContains(major.stderr, "tool version: 0.1.0\n");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.0: first");
 }
 
-test "release without a desc changes nothing" {
+test "release without --desc changes nothing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
@@ -1448,10 +1424,10 @@ test "release without a desc changes nothing" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "2.0.0\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--patch" }, "a desc on stdin\n");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
-    try expectContains(result.stderr, "tool: no desc given");
+    try expectContains(result.stderr, "--release needs --desc");
     try expectGitUnchanged(tmp.dir, head);
     try testing.expect(!util.fileExists(tmp.dir, "env.txt"));
 }
@@ -1464,7 +1440,7 @@ test "release needs a clean working tree" {
     try setupToolRepo(tmp.dir);
     try util.writeFile(tmp.dir, "wip.txt", "wip");
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nx\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "--release needs a clean working tree");
@@ -1484,7 +1460,7 @@ test "a failed check build or test commits nothing" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nx\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool (test): sh -c 'exit 4'");
@@ -1514,7 +1490,7 @@ test "a failed real build rolls back the release commit and tag" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nnope\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "nope" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: build failed");
@@ -1540,7 +1516,7 @@ test "a build that changes tracked files stops the release" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nx\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: the build changed files tracked by git, nothing was committed");
@@ -1559,7 +1535,7 @@ test "an existing tag stops the release before building" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release" }, "\nx\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: tag tool-v0.1.0 already exists");
@@ -1604,18 +1580,18 @@ test "releasing several targets commits each and stops at a failure" {
     const count_before = try gitOutput(tmp.dir, &.{ "rev-list", "--count", "HEAD" });
     defer testing.allocator.free(count_before);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "aa", "bb", "cc", "--release" }, "\nfirst a\n\nfirst b\n\nfirst c\n");
+    const result = iso.run(tmp.dir, &.{ "aa", "bb", "cc", "--release", "--desc", "first" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
-    // every prompt comes before any build
-    const last_prompt = std.mem.lastIndexOf(u8, result.stderr, "cc desc: ") orelse return error.TestExpectedContains;
+    // Every release is planned before any build.
+    const last_plan = std.mem.lastIndexOf(u8, result.stderr, "cc desc: first") orelse return error.TestExpectedContains;
     const first_build = std.mem.indexOf(u8, result.stderr, "aa (release): ") orelse return error.TestExpectedContains;
-    try testing.expect(last_prompt < first_build);
+    try testing.expect(last_plan < first_build);
 
     try expectContains(result.stderr, "aa: released 0.1.0");
     try expectContains(result.stderr, "bb: build failed");
     try expectContains(result.stderr, "skipped: cc");
-    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "aa 0.1.0: first a");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "aa 0.1.0: first");
     try testing.expect(try tagExists(tmp.dir, "aa-v0.1.0"));
     try testing.expect(!try tagExists(tmp.dir, "bb-v0.1.0"));
     try expectInstalledOutput(tmp.dir, "bin/aa", "aa 0.1.0 release");

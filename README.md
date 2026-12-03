@@ -134,36 +134,45 @@ Usage: repo-open (--flags)
 Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
 ```
 Usage: ii (target..) (--flags)
-  Build and install the Zig and Rust CLIs listed in ii.zon.
+  Build and install the Zig, Rust, and other CLIs listed in ii.zon.
   ii.zon is found in the current dir or the closest parent dir,
   stopping at the git repo root.
 
-  ii                        List targets and their current release.
+  ii never prompts and never reads stdin, so it is safe to run from scripts
+  and agents. Builds and tests also get no stdin. On success ii exits 0;
+  on any error it exits 1 with the reason on stderr.
+
+  ii                        List targets, their last release, and what is installed.
   ii target..               Dev build each target, in order. Does not install.
   ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
 
-  Release:
-    ii target.. --release   Ask for each target's new version and desc, then for
-                            each target: build with II_COMMIT=pending and run
-                            .@"test", commit ii.re.zon as
-                            "<target> <version>: <desc>", tag <target>-v<version>,
-                            build again with the real commit, and install it.
-                            Installs only ever come from a release, never from
-                            whatever is checked out (except --dev, as <name>-dev).
-                            If that build fails, the commit and tag are removed.
-                            Needs a clean working tree. Never pushes.
-    ii target --release --patch --desc "fix x"
-                            Skip the prompts: bump the last release with
-                            --major, --minor, or --patch (or --set-version 1.2.3),
-                            and set --desc.
-                            One target only. A missing one is still asked for.
-                            The first release is always 0.1.0.
+  Release: (needs a clean working tree, never pushes)
+    ii target.. --release --desc "text" [--major | --minor | --patch | --set-version x.y.z]
+      --desc is required. The version comes from each target's last release in
+      ii.re.zon: --patch (the default when no version flag is given), --minor,
+      or --major bump it; --set-version sets it and must be greater. The first
+      release is always 0.1.0, except with --set-version. With several targets,
+      each gets the same desc and bump.
+      For each target, in order:
+        1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
+        2. write ii.re.zon, commit it as "<target> <version>: <desc>",
+           tag <target>-v<version>
+        3. build again with the real commit and install that build
+      If step 3 fails, the commit and tag are removed. A failed target stops
+      the run: targets already released stay released, the rest are skipped.
+    Examples:
+      ii trash --release --desc "fix symlink handling"           1.2.3 > 1.2.4
+      ii trash -r --minor --desc "add --backup"                   1.2.3 > 1.3.0
+      ii trash -r --set-version 2.0.0 --desc "new flag names"     1.2.3 > 2.0.0
+      git push --follow-tags                                      publish it
 
   Install:
     ii target.. --install   Install the release recorded in ii.re.zon, built from
                             its tag in a temporary git worktree with the ii.zon
                             at that tag (or reused from the store). What is
                             checked out doesn't matter.
+  Installs only ever come from a release, never from whatever is checked out
+  (except --dev, as <name>-dev).
 
   Installed files:
     <bin dir>/<name> is a copy of the build. Every installed build is kept in
@@ -247,8 +256,10 @@ Usage: ii (target..) (--flags)
   --major             With --release: bump the major version, 1.2.3 > 2.0.0.
   --minor             With --release: bump the minor version, 1.2.3 > 1.3.0.
   --patch             With --release: bump the patch version, 1.2.3 > 1.2.4.
-  --set-version x.y.z With --release: release exactly this version.
-  --desc text         With --release: the release desc.
+                      The default when no version flag is given.
+  --set-version x.y.z With --release: release exactly this version, no leading zeros.
+  --desc text         With --release (required): the one-line release desc.
+                      Can't be empty or start with '-'.
   --no-check          With --release: skip the check build and .@"test", commit
                       and tag right away. The commit and tag are still removed
                       if the build fails.

@@ -31,11 +31,11 @@ Scope: CLIs only. Apps (.app bundles, .desktop files, icons) come later.
 ii                          List targets: last release and what is installed.
 ii <target>..               Dev build each target. Does not install.
 ii <target>.. --dev         Dev build and install each as <name>-dev.
-ii <target>.. --release     Prompt for version and desc, check build and test,
-                            commit, tag, build, install. One commit per target.
-ii <target> -r --patch --desc "x"
-                            No prompts: --major, --minor, --patch, or
-                            --set-version 1.2.3, and --desc. One target only.
+ii <target>.. --release --desc "x"
+                            Check build and test, commit, tag, build, install.
+                            One commit per target. --desc is required; the
+                            version is --patch unless --major, --minor, or
+                            --set-version 1.2.3 is given. ii never prompts.
 ii <target>.. --install     Install the release recorded in ii.re.zon, built
                             from its tag in a temporary worktree (or reused from
                             the store).
@@ -155,12 +155,13 @@ ii never edits `build.zig.zon` or `Cargo.toml`. Builds get the version from ii.
    `ii.re.zon` not ignored, every target listed once, and the install checks
    (owner, bin dir, a file ii did not install) pass, so a release never gets
    committed only to fail at install. A detached HEAD is a warning.
-2. **Prompt:** for each target, show the last release, ask for a version
-   (default: bump patch, or `0.1.0` for a first release) and a one-line desc.
-   The flags skip the prompts: a bump gives `0.1.0` for a first release,
-   `--set-version` must be greater than the last release. Versions are
-   `MAJOR.MINOR.PATCH` without leading zeros. All prompts happen up front,
-   then an existing `<target>-v<version>` tag stops everything.
+2. **Plan:** for each target, show the last release and work out the version
+   from the flags: `--patch` (the default), `--minor`, or `--major` bump it,
+   and a bump gives `0.1.0` for a first release; `--set-version` must be
+   greater than the last release. The desc comes from the required `--desc`.
+   ii never prompts or reads stdin. Versions are `MAJOR.MINOR.PATCH` without
+   leading zeros. Every target is planned up front, then an existing
+   `<target>-v<version>` tag stops everything.
 3. For each target, in order:
    1. **Check build** (skipped by `--no-check`): build the release with commit
       `pending`, run `.@"test"`, and make sure nothing tracked changed. A

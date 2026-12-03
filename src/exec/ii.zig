@@ -18,36 +18,45 @@ pub const release_file_name = "ii.re.zon";
 
 pub const help_msg =
     \\Usage: ii (target..) (--flags)
-    \\  Build and install the Zig and Rust CLIs listed in ii.zon.
+    \\  Build and install the Zig, Rust, and other CLIs listed in ii.zon.
     \\  ii.zon is found in the current dir or the closest parent dir,
     \\  stopping at the git repo root.
     \\
-    \\  ii                        List targets and their current release.
+    \\  ii never prompts and never reads stdin, so it is safe to run from scripts
+    \\  and agents. Builds and tests also get no stdin. On success ii exits 0;
+    \\  on any error it exits 1 with the reason on stderr.
+    \\
+    \\  ii                        List targets, their last release, and what is installed.
     \\  ii target..               Dev build each target, in order. Does not install.
     \\  ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
     \\
-    \\  Release:
-    \\    ii target.. --release   Ask for each target's new version and desc, then for
-    \\                            each target: build with II_COMMIT=pending and run
-    \\                            .@"test", commit ii.re.zon as
-    \\                            "<target> <version>: <desc>", tag <target>-v<version>,
-    \\                            build again with the real commit, and install it.
-    \\                            Installs only ever come from a release, never from
-    \\                            whatever is checked out (except --dev, as <name>-dev).
-    \\                            If that build fails, the commit and tag are removed.
-    \\                            Needs a clean working tree. Never pushes.
-    \\    ii target --release --patch --desc "fix x"
-    \\                            Skip the prompts: bump the last release with
-    \\                            --major, --minor, or --patch (or --set-version 1.2.3),
-    \\                            and set --desc.
-    \\                            One target only. A missing one is still asked for.
-    \\                            The first release is always 0.1.0.
+    \\  Release: (needs a clean working tree, never pushes)
+    \\    ii target.. --release --desc "text" [--major | --minor | --patch | --set-version x.y.z]
+    \\      --desc is required. The version comes from each target's last release in
+    \\      ii.re.zon: --patch (the default when no version flag is given), --minor,
+    \\      or --major bump it; --set-version sets it and must be greater. The first
+    \\      release is always 0.1.0, except with --set-version. With several targets,
+    \\      each gets the same desc and bump.
+    \\      For each target, in order:
+    \\        1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
+    \\        2. write ii.re.zon, commit it as "<target> <version>: <desc>",
+    \\           tag <target>-v<version>
+    \\        3. build again with the real commit and install that build
+    \\      If step 3 fails, the commit and tag are removed. A failed target stops
+    \\      the run: targets already released stay released, the rest are skipped.
+    \\    Examples:
+    \\      ii trash --release --desc "fix symlink handling"           1.2.3 > 1.2.4
+    \\      ii trash -r --minor --desc "add --backup"                   1.2.3 > 1.3.0
+    \\      ii trash -r --set-version 2.0.0 --desc "new flag names"     1.2.3 > 2.0.0
+    \\      git push --follow-tags                                      publish it
     \\
     \\  Install:
     \\    ii target.. --install   Install the release recorded in ii.re.zon, built from
     \\                            its tag in a temporary git worktree with the ii.zon
     \\                            at that tag (or reused from the store). What is
     \\                            checked out doesn't matter.
+    \\  Installs only ever come from a release, never from whatever is checked out
+    \\  (except --dev, as <name>-dev).
     \\
     \\  Installed files:
     \\    <bin dir>/<name> is a copy of the build. Every installed build is kept in
@@ -131,8 +140,10 @@ pub const help_msg =
     \\  --major             With --release: bump the major version, 1.2.3 > 2.0.0.
     \\  --minor             With --release: bump the minor version, 1.2.3 > 1.3.0.
     \\  --patch             With --release: bump the patch version, 1.2.3 > 1.2.4.
-    \\  --set-version x.y.z With --release: release exactly this version.
-    \\  --desc text         With --release: the release desc.
+    \\                      The default when no version flag is given.
+    \\  --set-version x.y.z With --release: release exactly this version, no leading zeros.
+    \\  --desc text         With --release (required): the one-line release desc.
+    \\                      Can't be empty or start with '-'.
     \\  --no-check          With --release: skip the check build and .@"test", commit
     \\                      and tag right away. The commit and tag are still removed
     \\                      if the build fails.
@@ -391,9 +402,11 @@ fn validateFlags(ctx: *Context) !void {
     if (bump_count > 0 or ctx.flag_desc != null) {
         if (!ctx.flag_release) {
             try ctx.reporter.pushError("--major, --minor, --patch, --set-version, and --desc go with --release", .{});
-        } else if (ctx.positionals.len > 1) {
-            try ctx.reporter.pushError("--major, --minor, --patch, --set-version, and --desc release one target at a time", .{});
         }
+    }
+    // ii never prompts, so a release has to get its desc from the command line.
+    if (ctx.flag_release and ctx.flag_desc == null) {
+        try ctx.reporter.pushError("--release needs --desc", .{});
     }
     if (ctx.flag_set_version) |text| {
         if (parseVersion(text) == null) try ctx.reporter.pushError("--set-version {s}: the version must look like 1.2.3 (no leading zeros)", .{text});
@@ -804,7 +817,8 @@ fn runStep(ctx: *Context, project: Project, target: Target, kind: VariantKind, s
 
     var child = util.exec.spawn(ctx.io, .{
         .args = argv,
-        .stdin = .inherit,
+        // ii is never interactive, so a build or test that reads stdin sees end of input instead of waiting.
+        .stdin = .ignore,
         .stdout = if (capture_stdout) .pipe else .inherit,
         .stderr = .inherit,
         .cwd = .{ .path = project.root },
@@ -1366,10 +1380,10 @@ fn releaseTargets(ctx: *Context, project: Project, targets: []const *const Targe
     }
     if (ctx.reporter.isError()) ctx.reporter.EXIT_WITH_REPORT(1);
 
-    // ask everything up front so the builds can run unattended
+    // Plan every release before building, so a bad version stops the run before anything is committed.
     var plans: std.ArrayList(ReleasePlan) = .empty;
     for (targets) |target| {
-        const release = promptRelease(ctx, target.*, stamp.date) catch |err| switch (err) {
+        const release = planRelease(ctx, target.*, stamp.date) catch |err| switch (err) {
             error.Failed => ctx.reporter.EXIT_WITH_REPORT(1),
             else => return err,
         };
@@ -1539,7 +1553,8 @@ fn gitRun(ctx: *Context, root: []const u8, args: []const []const u8) !void {
     return fail(ctx, "git {s} failed: {s}", .{ try joinArgv(ctx.arena, args), output });
 }
 
-fn promptRelease(ctx: *Context, target: Target, date: []const u8) !Release {
+/// The version and desc of the next release of `target`, from the flags only: ii never prompts.
+fn planRelease(ctx: *Context, target: Target, date: []const u8) !Release {
     const name = target.name;
     const previous = target.release;
     const previous_version = if (previous) |p| parseVersion(p.version) else null;
@@ -1558,30 +1573,23 @@ fn promptRelease(ctx: *Context, target: Target, date: []const u8) !Release {
         }
         util.log("{s} version: {s}", .{ name, text });
         break :blk text;
-    } else if (ctx.bump()) |part| blk: {
+    } else blk: {
+        // With no version flag, a release is a patch release.
+        const part = ctx.bump() orelse .patch;
         if (previous != null and previous_version == null) {
             return fail(ctx, "{s}: can't bump the last release '{s}', it isn't MAJOR.MINOR.PATCH", .{ name, previous.?.version });
         }
-        // the first release is always 0.1.0
+        // The first release is always 0.1.0.
         const bumped = if (previous_version) |v| bumpVersion(v, part) else [3]u64{ 0, 1, 0 };
         const text = try util.fmt(ctx.arena, "{d}.{d}.{d}", .{ bumped[0], bumped[1], bumped[2] });
         util.log("{s} version: {s}", .{ name, text });
         break :blk text;
-    } else try promptVersion(ctx, name, previous, previous_version);
-
-    const desc = if (ctx.flag_desc) |flag_desc| blk: {
-        const text = util.trim(flag_desc);
-        util.log("{s} desc: {s}", .{ name, text });
-        break :blk text;
-    } else while (true) {
-        std.debug.print("{s} desc: ", .{name});
-        const line = try readLine(ctx) orelse return fail(ctx, "{s}: no desc given", .{name});
-        if (line.len == 0) {
-            util.log("  a short description is needed", .{});
-            continue;
-        }
-        break line;
     };
+
+    // validateFlags refuses --release without --desc.
+    const desc = util.trim(ctx.flag_desc.?);
+    std.debug.assert(desc.len > 0);
+    util.log("{s} desc: {s}", .{ name, desc });
 
     return .{ .name = name, .version = version, .desc = desc, .date = date };
 }
@@ -1594,49 +1602,6 @@ fn bumpVersion(v: [3]u64, part: VersionPart) [3]u64 {
         .minor => .{ v[0], v[1] + 1, 0 },
         .patch => .{ v[0], v[1], v[2] + 1 },
     };
-}
-
-fn promptVersion(ctx: *Context, name: []const u8, previous: ?Release, previous_version: ?[3]u64) ![]const u8 {
-    const default_version: ?[]const u8 = if (previous_version) |v|
-        try util.fmt(ctx.arena, "{d}.{d}.{d}", .{ v[0], v[1], v[2] + 1 })
-    else if (previous == null)
-        "0.1.0"
-    else
-        null;
-
-    while (true) {
-        if (default_version) |default| {
-            std.debug.print("{s} version [{s}]: ", .{ name, default });
-        } else {
-            std.debug.print("{s} version: ", .{name});
-        }
-        const line = try readLine(ctx) orelse return fail(ctx, "{s}: no version given", .{name});
-        const input = if (line.len == 0) default_version orelse "" else line;
-        const parsed = parseVersion(input) orelse {
-            util.log("  the version must look like 1.2.3 (no leading zeros)", .{});
-            continue;
-        };
-        if (previous_version) |p| {
-            if (!versionLess(p, parsed)) {
-                util.log("  the version must be greater than {s}", .{previous.?.version});
-                continue;
-            }
-        }
-        return input;
-    }
-}
-
-/// next trimmed line of stdin, null at end of input
-fn readLine(ctx: *Context) !?[]const u8 {
-    if (ctx.stdin_reader == null) {
-        ctx.stdin_reader = Io.File.stdin().readerStreaming(ctx.io, &ctx.stdin_buffer);
-    }
-    const reader = &ctx.stdin_reader.?.interface;
-    const line = reader.takeDelimiter('\n') catch |err| switch (err) {
-        error.StreamTooLong => return fail(ctx, "input line is too long", .{}),
-        error.ReadFailed => return fail(ctx, "could not read stdin", .{}),
-    } orelse return null;
-    return try ctx.arena.dupe(u8, util.trim(std.mem.trimEnd(u8, line, "\r")));
 }
 
 /// MAJOR.MINOR.PATCH, digits only, no leading zeros
@@ -1672,10 +1637,6 @@ const Context = struct {
     /// absolute, set by resolveDirs
     bin_dir: []const u8 = "",
     store_dir: []const u8 = "",
-
-    /// release prompts read lines from here
-    stdin_buffer: [4096]u8 = undefined,
-    stdin_reader: ?Io.File.Reader = null,
 
     args: ArgIterator = undefined,
     positionals: [][:0]const u8 = undefined,
