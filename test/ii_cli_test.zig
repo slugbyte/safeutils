@@ -17,8 +17,12 @@ fn getIiExePath() []const u8 {
     return result;
 }
 
+/// run ii with its store and bin dir inside `cwd_dir`, never the real ones
 fn runIi(cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
-    return util.runBinary(getIiExePath(), cwd_dir, args);
+    return util.runBinaryWithEnv(getIiExePath(), cwd_dir, args, &.{
+        .{ .key = "SAFEUTILS_II_STORE_DIR", .value = "store" },
+        .{ .key = "SAFEUTILS_II_BIN_DIR", .value = "bin" },
+    });
 }
 
 fn runCommand(cwd_dir: std.Io.Dir, args: []const []const u8) !void {
@@ -63,24 +67,36 @@ const build_script =
 
 const tool_config =
     \\.{
-    \\    .targets = .{
-    \\        .tool = .{
-    \\            .lang = .cmd,
-    \\            .out = "out/tool",
-    \\            .variants = .{
-    \\                .dev = .{ .args = .{ "sh", "build.sh", "tool" } },
-    \\                .release = .{ .args = .{ "sh", "build.sh", "tool" } },
-    \\            },
-    \\        },
+    \\    .{
+    \\        .name = "tool",
+    \\        .lang = .cmd,
+    \\        .out = "out/tool",
+    \\        .dev = .{ "sh", "build.sh", "tool" },
+    \\        .release = .{ "sh", "build.sh", "tool" },
+    \\        .@"test" = .{},
     \\    },
     \\}
     \\
 ;
 
+/// write ii.zon with `targets`, a ZON list of targets
+fn writeConfig(dir: std.Io.Dir, targets: []const u8) !void {
+    const content = try std.fmt.allocPrint(testing.allocator, ".{{ .spec = 1, .targets = {s} }}\n", .{targets});
+    defer testing.allocator.free(content);
+    try util.writeFile(dir, "ii.zon", content);
+}
+
+/// write ii.re.zon with `releases`, a ZON list of releases
+fn writeReleases(dir: std.Io.Dir, releases: []const u8) !void {
+    const content = try std.fmt.allocPrint(testing.allocator, ".{{ .spec = 1, .releases = {s} }}\n", .{releases});
+    defer testing.allocator.free(content);
+    try util.writeFile(dir, "ii.re.zon", content);
+}
+
 fn setupToolRepo(dir: std.Io.Dir) !void {
     try initGitRepo(dir);
     try util.writeFile(dir, "build.sh", build_script);
-    try util.writeFile(dir, "ii.zon", tool_config);
+    try writeConfig(dir, tool_config);
     try commitAll(dir);
 }
 
@@ -126,16 +142,14 @@ test "lists targets with their release" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon",
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .alpha = .{ .lang = .zig },
-        \\        .@"beta-long" = .{ .lang = .rust },
-        \\    },
+        \\    .{ .name = "alpha", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{} },
+        \\    .{ .name = "beta-long", .lang = .rust, .dev = .{"build"}, .release = .{"build"}, .@"test" = .{} },
         \\}
     );
-    try util.writeFile(tmp.dir, "ii-release.zon",
-        \\.{ .alpha = .{ .version = "1.2.3", .desc = "first cut", .date = "26.01.02 03:04" } }
+    try writeReleases(tmp.dir,
+        \\.{ .{ .name = "alpha", .version = "1.2.3", .desc = "first cut", .date = "26.01.02 03:04" } }
     );
 
     const result = runIi(tmp.dir, &.{});
@@ -191,8 +205,8 @@ test "dev build uses the released version" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try setupToolRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii-release.zon",
-        \\.{ .tool = .{ .version = "2.0.1", .desc = "big one", .date = "26.01.02 03:04" } }
+    try writeReleases(tmp.dir,
+        \\.{ .{ .name = "tool", .version = "2.0.1", .desc = "big one", .date = "26.01.02 03:04" } }
     );
     try commitAll(tmp.dir);
 
@@ -228,7 +242,7 @@ test "outside a git repo the commit is unknown" {
     // repo root without a HEAD commit
     try runCommand(tmp.dir, &.{ "git", "init", "-q" });
     try util.writeFile(tmp.dir, "build.sh", build_script);
-    try util.writeFile(tmp.dir, "ii.zon", tool_config);
+    try writeConfig(tmp.dir, tool_config);
 
     const result = runIi(tmp.dir, &.{"tool"});
     defer result.deinit();
@@ -245,25 +259,23 @@ test "a failed build stops and skips the remaining targets" {
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
     try util.writeFile(tmp.dir, "build.sh", build_script);
-    try util.writeFile(tmp.dir, "ii.zon",
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .broken = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/broken",
-        \\            .variants = .{
-        \\                .dev = .{ .args = .{ "sh", "-c", "exit 3" } },
-        \\                .release = .{ .args = .{ "sh", "-c", "exit 3" } },
-        \\            },
-        \\        },
-        \\        .ok = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/ok",
-        \\            .variants = .{
-        \\                .dev = .{ .args = .{ "sh", "build.sh", "ok" } },
-        \\                .release = .{ .args = .{ "sh", "build.sh", "ok" } },
-        \\            },
-        \\        },
+        \\    .{
+        \\        .name = "broken",
+        \\        .lang = .cmd,
+        \\        .out = "out/broken",
+        \\        .dev = .{ "sh", "-c", "exit 3" },
+        \\        .release = .{ "sh", "-c", "exit 3" },
+        \\        .@"test" = .{},
+        \\    },
+        \\    .{
+        \\        .name = "ok",
+        \\        .lang = .cmd,
+        \\        .out = "out/ok",
+        \\        .dev = .{ "sh", "build.sh", "ok" },
+        \\        .release = .{ "sh", "build.sh", "ok" },
+        \\        .@"test" = .{},
         \\    },
         \\}
     );
@@ -293,14 +305,15 @@ test "a build that leaves no output is an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon",
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .ghost = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/ghost",
-        \\            .variants = .{ .dev = .{ .args = .{"true"} }, .release = .{ .args = .{"true"} } },
-        \\        },
+        \\    .{
+        \\        .name = "ghost",
+        \\        .lang = .cmd,
+        \\        .out = "out/ghost",
+        \\        .dev = .{"true"},
+        \\        .release = .{"true"},
+        \\        .@"test" = .{},
         \\    },
         \\}
     );
@@ -316,17 +329,15 @@ test "a missing build tool is an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon",
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .gone = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/gone",
-        \\            .variants = .{
-        \\                .dev = .{ .args = .{"ii-test-no-such-tool"} },
-        \\                .release = .{ .args = .{"ii-test-no-such-tool"} },
-        \\            },
-        \\        },
+        \\    .{
+        \\        .name = "gone",
+        \\        .lang = .cmd,
+        \\        .out = "out/gone",
+        \\        .dev = .{"ii-test-no-such-tool"},
+        \\        .release = .{"ii-test-no-such-tool"},
+        \\        .@"test" = .{},
         \\    },
         \\}
     );
@@ -341,7 +352,7 @@ test "zon syntax errors report the location" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon", ".{ .targets = .{ .a = } }");
+    try util.writeFile(tmp.dir, "ii.zon", ".{ .{ .name = } }");
 
     const result = runIi(tmp.dir, &.{});
     defer result.deinit();
@@ -349,34 +360,73 @@ test "zon syntax errors report the location" {
     try expectContains(result.stderr, "ii.zon:1:");
 }
 
-test "unknown fields in ii.zon are errors" {
+test "unknown and missing fields in ii.zon are errors" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
 
-    try util.writeFile(tmp.dir, "ii.zon", ".{ .targets = .{ .a = .{ .lang = .zig, .colour = 1 } } }");
+    try writeConfig(tmp.dir,
+        \\.{ .{ .name = "a", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{}, .colour = 1 } }
+    );
     const field_result = runIi(tmp.dir, &.{});
     defer field_result.deinit();
     try testing.expectEqual(@as(?u8, 1), field_result.code);
     try expectContains(field_result.stderr, "colour");
 
-    try util.writeFile(tmp.dir, "ii.zon", ".{ .targetz = .{} }");
+    try writeConfig(tmp.dir, ".{ .{ .name = \"a\", .lang = .zig, .dev = .{}, .release = .{} } }");
+    const missing_result = runIi(tmp.dir, &.{});
+    defer missing_result.deinit();
+    try testing.expectEqual(@as(?u8, 1), missing_result.code);
+    try expectContains(missing_result.stderr, "ii.zon:1:");
+    try expectContains(missing_result.stderr, "test");
+
+    // the old format, a bare list with no .spec
+    try util.writeFile(tmp.dir, "ii.zon", ".{ .{ .name = \"a\", .lang = .zig, .dev = .{}, .release = .{}, .@\"test\" = .{} } }");
     const root_result = runIi(tmp.dir, &.{});
     defer root_result.deinit();
     try testing.expectEqual(@as(?u8, 1), root_result.code);
-    try expectContains(root_result.stderr, "ii.zon:1:5: error: unknown field 'targetz', expected 'targets'");
+    try expectContains(root_result.stderr, "ii.zon:1:");
 }
 
-test "cmd targets need args and out, and names must be plain" {
+test "a .spec this ii does not read is an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon",
+
+    try util.writeFile(tmp.dir, "ii.zon", ".{ .spec = 2, .targets = .{}, .something_new = 1 }");
+    const newer = runIi(tmp.dir, &.{});
+    defer newer.deinit();
+    try testing.expectEqual(@as(?u8, 1), newer.code);
+    try expectContains(newer.stderr, "ii.zon: .spec = 2 is from a newer ii, this one reads .spec = 1, update ii");
+
+    try util.writeFile(tmp.dir, "ii.zon", ".{ .spec = 0, .targets = .{} }");
+    const older = runIi(tmp.dir, &.{});
+    defer older.deinit();
+    try testing.expectEqual(@as(?u8, 1), older.code);
+    try expectContains(older.stderr, "ii.zon: .spec = 0 is not supported");
+
+    try writeConfig(tmp.dir, ".{}");
+    try util.writeFile(tmp.dir, "ii.re.zon", ".{ .spec = 7, .releases = .{} }");
+    const release = runIi(tmp.dir, &.{});
+    defer release.deinit();
+    try testing.expectEqual(@as(?u8, 1), release.code);
+    try expectContains(release.stderr, "ii.re.zon: .spec = 7 is from a newer ii");
+}
+
+test "cmd and rust targets need args, cmd needs out, names are plain and unique" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try initGitRepo(tmp.dir);
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .bare = .{ .lang = .cmd },
-        \\        .@"../up" = .{ .lang = .zig },
-        \\    },
+        \\    .{ .name = "bare", .lang = .cmd, .dev = .{}, .release = .{}, .@"test" = .{} },
+        \\    .{ .name = "rusty", .lang = .rust, .dev = .{}, .release = .{"build"}, .@"test" = .{} },
+        \\    .{ .name = "rout", .lang = .rust, .dev = .{"build"}, .release = .{"build"}, .@"test" = .{}, .out = "x" },
+        \\    .{ .name = "zout", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{}, .out = "x" },
+        \\    .{ .name = "zpre", .lang = .zig, .dev = .{ "-p", "x" }, .release = .{"--prefix"}, .@"test" = .{} },
+        \\    .{ .name = "../up", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{} },
+        \\    .{ .name = "twice", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{} },
+        \\    .{ .name = "twice", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{} },
         \\}
     );
 
@@ -384,12 +434,18 @@ test "cmd targets need args and out, and names must be plain" {
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "target bare: .lang = .cmd needs .out");
-    try expectContains(result.stderr, "target bare: .lang = .cmd needs .variants.dev.args");
-    try expectContains(result.stderr, "target bare: .lang = .cmd needs .variants.release.args");
+    try expectContains(result.stderr, "target bare: .lang = .cmd needs .dev args");
+    try expectContains(result.stderr, "target bare: .lang = .cmd needs .release args");
+    try expectContains(result.stderr, "target rusty: .lang = .rust needs .dev args");
+    try expectContains(result.stderr, "target rout: .lang = .rust takes no .out");
+    try expectContains(result.stderr, "target zout: .lang = .zig takes no .out");
+    try expectContains(result.stderr, "target zpre: .dev can't set -p/--prefix");
+    try expectContains(result.stderr, "target zpre: .release can't set -p/--prefix");
     try expectContains(result.stderr, "invalid target name '../up'");
+    try expectContains(result.stderr, "target twice is listed twice");
 }
 
-test "zig and rust targets run zig build and cargo build with default args" {
+test "zig and rust targets run zig build and cargo with their args" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try initGitRepo(tmp.dir);
@@ -398,21 +454,24 @@ test "zig and rust targets run zig build and cargo build with default args" {
     try util.writeExecutable(tmp.dir, "fakebin/zig",
         \\#!/bin/sh
         \\echo "$@" > zig-args.txt
-        \\mkdir -p zig-out/bin && printf bin > zig-out/bin/zz
+        \\prefix=zig-out
+        \\while [ $# -gt 0 ]; do [ "$1" = -p ] && prefix=$2; shift; done
+        \\mkdir -p "$prefix/bin" && printf bin > "$prefix/bin/zz"
         \\
     );
     try util.writeExecutable(tmp.dir, "fakebin/cargo",
         \\#!/bin/sh
         \\echo "$@" > cargo-args.txt
         \\mkdir -p target/debug && printf bin > target/debug/rr
+        \\echo '{"reason":"compiler-artifact","target":{"name":"rr"},"executable":null}'
+        \\echo '{"reason":"compiler-artifact","target":{"name":"rr"},"executable":"'"$PWD"'/target/debug/rr"}'
+        \\echo '{"reason":"build-finished","success":true}'
         \\
     );
-    try util.writeFile(tmp.dir, "ii.zon",
+    try writeConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .zz = .{ .lang = .zig },
-        \\        .rr = .{ .lang = .rust },
-        \\    },
+        \\    .{ .name = "zz", .lang = .zig, .dev = .{}, .release = .{}, .@"test" = .{} },
+        \\    .{ .name = "rr", .lang = .rust, .dev = .{ "build", "--bin", "rr" }, .release = .{"build"}, .@"test" = .{} },
         \\}
     );
     try commitAll(tmp.dir);
@@ -428,19 +487,69 @@ test "zig and rust targets run zig build and cargo build with default args" {
 
     const result = util.runBinaryWithEnv(getIiExePath(), tmp.dir, &.{ "zz", "rr" }, &.{
         .{ .key = "PATH", .value = path },
+        .{ .key = "SAFEUTILS_II_STORE_DIR", .value = "store" },
     });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try expectContains(result.stderr, "zz (dev) > zig-out/bin/zz\n");
-    try expectContains(result.stderr, "rr (dev) > target/debug/rr\n");
+    // zig gets ii's own prefix, zig-out stays empty
+    try expectContains(result.stderr, "/store/out/zz-dev/bin/zz\n");
+    try testing.expect(!util.dirExists(tmp.dir, "zig-out"));
+    // the path cargo reported
+    try expectContains(result.stderr, "/target/debug/rr\n");
 
     const zig_args = try util.readFile(tmp.dir, "zig-args.txt");
     defer testing.allocator.free(zig_args);
-    try testing.expectEqualStrings("build\n", zig_args);
+    try testing.expect(std.mem.startsWith(u8, zig_args, "build -p "));
+    try expectContains(zig_args, "/store/out/zz-dev -Dii-target=zz -Dii-version=0.0.0 -Dii-desc=dev -Dii-date=");
+    try expectContains(zig_args, " -Dii-dirty=");
 
     const cargo_args = try util.readFile(tmp.dir, "cargo-args.txt");
     defer testing.allocator.free(cargo_args);
-    try testing.expectEqualStrings("build --bin rr\n", cargo_args);
+    try testing.expectEqualStrings("build --bin rr --message-format=json-render-diagnostics\n", cargo_args);
+}
+
+test "a cargo build with several executables installs the one named like the target" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try initGitRepo(tmp.dir);
+    try tmp.dir.createDirPath(io, "fakebin");
+    try util.writeExecutable(tmp.dir, "fakebin/cargo",
+        \\#!/bin/sh
+        \\mkdir -p target/debug && printf a > target/debug/helper && printf b > target/debug/rr
+        \\echo '{"reason":"compiler-artifact","target":{"name":"helper"},"executable":"'"$PWD"'/target/debug/helper"}'
+        \\echo '{"reason":"compiler-artifact","target":{"name":"rr"},"executable":"'"$PWD"'/target/debug/rr"}'
+        \\
+    );
+    try writeConfig(tmp.dir,
+        \\.{
+        \\    .{ .name = "rr", .lang = .rust, .dev = .{"build"}, .release = .{"build"}, .@"test" = .{} },
+        \\    .{ .name = "other", .lang = .rust, .dev = .{"build"}, .release = .{"build"}, .@"test" = .{} },
+        \\}
+    );
+    try commitAll(tmp.dir);
+
+    var fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+    const fakebin = try util.realpathAlloc(fakebin_dir);
+    defer testing.allocator.free(fakebin);
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}:{s}", .{ fakebin, env_map.get("PATH") orelse "/usr/bin:/bin" });
+    defer testing.allocator.free(path);
+    const env = [_]util.EnvVar{
+        .{ .key = "PATH", .value = path },
+        .{ .key = "SAFEUTILS_II_STORE_DIR", .value = "store" },
+    };
+
+    const named = util.runBinaryWithEnv(getIiExePath(), tmp.dir, &.{"rr"}, &env);
+    defer named.deinit();
+    try expectSuccess(named);
+    try expectContains(named.stderr, "/target/debug/rr\n");
+
+    const unnamed = util.runBinaryWithEnv(getIiExePath(), tmp.dir, &.{"other"}, &env);
+    defer unnamed.deinit();
+    try testing.expectEqual(@as(?u8, 1), unnamed.code);
+    try expectContains(unnamed.stderr, "other: cargo built 2 executables and none is named other, add `--bin <bin>` to the args");
 }
 
 // ---------------------------------------------------------------- install, undo, history, list
@@ -450,6 +559,8 @@ const Isolated = struct {
     root: []u8,
     bin: []u8,
     store: []u8,
+    trash: []u8,
+    trash_info: []u8,
 
     fn init(dir: std.Io.Dir) !Isolated {
         const root = try util.realpathAlloc(dir);
@@ -457,6 +568,8 @@ const Isolated = struct {
             .root = root,
             .bin = try std.fmt.allocPrint(testing.allocator, "{s}/bin", .{root}),
             .store = try std.fmt.allocPrint(testing.allocator, "{s}/store", .{root}),
+            .trash = try std.fmt.allocPrint(testing.allocator, "{s}/trash", .{root}),
+            .trash_info = try std.fmt.allocPrint(testing.allocator, "{s}/trash-info", .{root}),
         };
     }
 
@@ -464,6 +577,8 @@ const Isolated = struct {
         testing.allocator.free(self.root);
         testing.allocator.free(self.bin);
         testing.allocator.free(self.store);
+        testing.allocator.free(self.trash);
+        testing.allocator.free(self.trash_info);
     }
 
     fn run(self: Isolated, cwd_dir: std.Io.Dir, args: []const []const u8) util.CliResult {
@@ -471,14 +586,16 @@ const Isolated = struct {
             .{ .key = "HOME", .value = self.root },
             .{ .key = "SAFEUTILS_II_BIN_DIR", .value = self.bin },
             .{ .key = "SAFEUTILS_II_STORE_DIR", .value = self.store },
+            .{ .key = "SAFEUTILS_TRASH_DIR", .value = self.trash },
+            .{ .key = "SAFEUTILS_TRASH_INFO_DIR", .value = self.trash_info },
         });
     }
 };
 
 fn writeRelease(dir: std.Io.Dir, version: []const u8) !void {
-    const content = try std.fmt.allocPrint(testing.allocator, ".{{ .tool = .{{ .version = \"{s}\", .desc = \"release {s}\", .date = \"26.01.02 03:04\" }} }}\n", .{ version, version });
+    const content = try std.fmt.allocPrint(testing.allocator, ".{{ .{{ .name = \"tool\", .version = \"{s}\", .desc = \"release {s}\", .date = \"26.01.02 03:04\" }} }}\n", .{ version, version });
     defer testing.allocator.free(content);
-    try util.writeFile(dir, "ii-release.zon", content);
+    try writeReleases(dir, content);
     try commitAll(dir);
 }
 
@@ -510,116 +627,67 @@ fn expectSuccess(result: util.CliResult) !void {
     }
 }
 
-test "install links the release build from the store" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const iso = try Isolated.init(tmp.dir);
-    defer iso.deinit();
-    try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
+/// release the next patch of tool without prompts
+fn releaseTool(iso: Isolated, dir: std.Io.Dir, extra: []const []const u8) !util.CliResult {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(testing.allocator);
+    try argv.appendSlice(testing.allocator, &.{ "tool", "-r", "--patch", "--desc", "next" });
+    try argv.appendSlice(testing.allocator, extra);
+    return iso.run(dir, argv.items);
+}
 
-    const result = iso.run(tmp.dir, &.{ "tool", "--install" });
+fn expectReleased(iso: Isolated, dir: std.Io.Dir, extra: []const []const u8) !void {
+    const result = try releaseTool(iso, dir, extra);
     defer result.deinit();
     try expectSuccess(result);
+}
 
+test "release installs a copy of the build and records its hash" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    try expectReleased(iso, tmp.dir, &.{});
+    try testing.expect(!isSymlink(tmp.dir, "bin/tool"));
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+    try testing.expect(util.dirExists(tmp.dir, "store/builds/tool"));
+
+    const installed = try util.readFile(tmp.dir, "store/installed.zon");
+    defer testing.allocator.free(installed);
+    try expectContains(installed, ".spec = 1");
+    try expectContains(installed, ".name = \"tool\"");
+    try expectContains(installed, ".sha256 = \"");
+    try expectContains(installed, ".desc = \"next\"");
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
-    const expected_link = try std.fmt.allocPrint(testing.allocator, "{s}/tool/1.0.0-{s}/tool", .{ iso.store, head[0..8] });
-    defer testing.allocator.free(expected_link);
-
-    var link_buffer: [fs.max_path_bytes]u8 = undefined;
-    try testing.expectEqualStrings(expected_link, try util.readLink(tmp.dir, "bin/tool", &link_buffer));
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 1.0.0 release");
-
-    const env = try util.readFile(tmp.dir, "env.txt");
-    defer testing.allocator.free(env);
-    try expectContains(env, "II_DESC=release 1.0.0\n");
-    try expectContains(env, "II_DATE=26.01.02 03:04\n");
-    try expectContains(env, "II_VARIANT=release\n");
-
-    const meta_path = try std.fmt.allocPrint(testing.allocator, "store/tool/1.0.0-{s}/meta.zon", .{head[0..8]});
-    defer testing.allocator.free(meta_path);
-    const meta = try util.readFile(tmp.dir, meta_path);
-    defer testing.allocator.free(meta);
-    try expectContains(meta, ".desc = \"release 1.0.0\"");
-    try expectContains(meta, head);
+    try expectContains(installed, head);
 }
 
-test "install needs a release and a clean working tree" {
+test "undo steps back through versions and then removes the file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    const no_release = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer no_release.deinit();
-    try testing.expectEqual(@as(?u8, 1), no_release.code);
-    try expectContains(no_release.stderr, "tool: no release in ii-release.zon");
-
-    try writeRelease(tmp.dir, "1.0.0");
-    try util.writeFile(tmp.dir, "wip.txt", "wip");
-    const dirty = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer dirty.deinit();
-    try testing.expectEqual(@as(?u8, 1), dirty.code);
-    try expectContains(dirty.stderr, "--install needs a clean working tree");
-
-    try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
-    try testing.expect(!util.fileExists(tmp.dir, "env.txt"));
-}
-
-test "reinstalling the same release reuses the store" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const iso = try Isolated.init(tmp.dir);
-    defer iso.deinit();
-    try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
-
-    const first = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer first.deinit();
-    try expectSuccess(first);
-    const second = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer second.deinit();
-    try expectSuccess(second);
-    try expectContains(second.stderr, "is already in the store");
-
-    const history = iso.run(tmp.dir, &.{ "tool", "--history" });
-    defer history.deinit();
-    try expectSuccess(history);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, history.stderr, "1.0.0-"));
-}
-
-test "undo steps back through versions and then removes the link" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const iso = try Isolated.init(tmp.dir);
-    defer iso.deinit();
-    try setupToolRepo(tmp.dir);
-
-    try writeRelease(tmp.dir, "1.0.0");
-    const install_1 = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install_1.deinit();
-    try expectSuccess(install_1);
-
-    try writeRelease(tmp.dir, "1.1.0");
-    const install_2 = iso.run(tmp.dir, &.{ "tool", "-i" });
-    defer install_2.deinit();
-    try expectSuccess(install_2);
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 1.1.0 release");
+    try expectReleased(iso, tmp.dir, &.{});
+    try expectReleased(iso, tmp.dir, &.{});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.1 release");
 
     const history = iso.run(tmp.dir, &.{ "tool", "--history" });
     defer history.deinit();
     try expectSuccess(history);
     // newest first, current marked
-    const newest = std.mem.indexOf(u8, history.stderr, "* 1.1.0-") orelse return error.TestExpectedContains;
-    const older = std.mem.indexOf(u8, history.stderr, "  1.0.0-") orelse return error.TestExpectedContains;
+    const newest = std.mem.indexOf(u8, history.stderr, "* 0.1.1-") orelse return error.TestExpectedContains;
+    const older = std.mem.indexOf(u8, history.stderr, "  0.1.0-") orelse return error.TestExpectedContains;
     try testing.expect(newest < older);
 
     const undo_1 = iso.run(tmp.dir, &.{ "tool", "--undo" });
     defer undo_1.deinit();
     try expectSuccess(undo_1);
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 1.0.0 release");
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
 
     const undo_2 = iso.run(tmp.dir, &.{ "tool", "-u" });
     defer undo_2.deinit();
@@ -633,73 +701,61 @@ test "undo steps back through versions and then removes the link" {
     try expectContains(undo_3.stderr, "tool: nothing to undo");
 
     // builds stay in the store
-    try testing.expect(util.dirExists(tmp.dir, "store/tool"));
+    try testing.expect(util.dirExists(tmp.dir, "store/builds/tool"));
 }
 
-test "install keeps a file it did not put there and undo puts it back" {
+test "a file ii did not install blocks the release unless --trash or --backup" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
     try tmp.dir.createDirPath(io, "bin");
     try util.writeExecutable(tmp.dir, "bin/tool", "#!/bin/sh\necho original\n");
+    const head = try gitHead(tmp.dir);
+    defer testing.allocator.free(head);
 
-    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install.deinit();
-    try expectSuccess(install);
-    try expectContains(install.stderr, "moved the existing");
-    try testing.expect(isSymlink(tmp.dir, "bin/tool"));
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 1.0.0 release");
-
-    const undo = iso.run(tmp.dir, &.{ "tool", "--undo" });
-    defer undo.deinit();
-    try expectSuccess(undo);
-    try testing.expect(!isSymlink(tmp.dir, "bin/tool"));
+    // refused before anything is built or committed
+    const refused = try releaseTool(iso, tmp.dir, &.{});
+    defer refused.deinit();
+    try testing.expectEqual(@as(?u8, 1), refused.code);
+    try expectContains(refused.stderr, "exists and ii did not install it there (use --trash or --backup)");
+    try expectGitUnchanged(tmp.dir, head);
     try expectInstalledOutput(tmp.dir, "bin/tool", "original");
 
-    // the original is no longer tracked
-    const list = iso.run(tmp.dir, &.{"--list"});
-    defer list.deinit();
-    try expectSuccess(list);
-    try expectContains(list.stderr, "nothing installed by ii");
+    try expectReleased(iso, tmp.dir, &.{"--backup"});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+    try expectInstalledOutput(tmp.dir, "bin/tool.backup~", "original");
+
+    // a symlink, like an install from an older ii, is foreign too
+    try tmp.dir.deleteFile(io, "bin/tool");
+    try tmp.dir.symLink(io, "tool.backup~", "bin/tool", .{});
+    try expectReleased(iso, tmp.dir, &.{"--trash"});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.1 release");
+    try testing.expect(!isSymlink(tmp.dir, "bin/tool"));
+    try testing.expect(util.dirExists(tmp.dir, "trash"));
 }
 
-test "a failed install build leaves the bin dir alone" {
+test "a failed release build leaves the bin dir alone" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
-    try initGitRepo(tmp.dir);
-    try util.writeFile(tmp.dir, "ii.zon",
-        \\.{
-        \\    .targets = .{
-        \\        .tool = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/tool",
-        \\            .variants = .{
-        \\                .dev = .{ .args = .{ "sh", "-c", "exit 1" } },
-        \\                .release = .{ .args = .{ "sh", "-c", "exit 1" } },
-        \\            },
-        \\        },
-        \\    },
-        \\}
-    );
-    try writeRelease(tmp.dir, "1.0.0");
+    try setupRepoWithConfig(tmp.dir, toolConfigWithRelease(
+        \\"sh", "-c", "exit 1"
+    , ""));
     try tmp.dir.createDirPath(io, "bin");
     try util.writeExecutable(tmp.dir, "bin/tool", "#!/bin/sh\necho original\n");
 
-    const result = iso.run(tmp.dir, &.{ "tool", "--install" });
+    const result = try releaseTool(iso, tmp.dir, &.{"--trash"});
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: build failed");
-    try testing.expect(!isSymlink(tmp.dir, "bin/tool"));
     try expectInstalledOutput(tmp.dir, "bin/tool", "original");
     try testing.expect(!util.fileExists(tmp.dir, "store/installed.zon"));
 }
 
-test "dev install goes to <bin>-dev and allows uncommitted changes" {
+test "dev install goes to <name>-dev, allows uncommitted changes, and keeps each build" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
@@ -707,43 +763,58 @@ test "dev install goes to <bin>-dev and allows uncommitted changes" {
     try setupToolRepo(tmp.dir);
     try util.writeFile(tmp.dir, "wip.txt", "wip");
 
-    const result = iso.run(tmp.dir, &.{ "tool", "--install", "--dev" });
-    defer result.deinit();
-    try expectSuccess(result);
+    const first = iso.run(tmp.dir, &.{ "tool", "--dev" });
+    defer first.deinit();
+    try expectSuccess(first);
     try expectInstalledOutput(tmp.dir, "bin/tool-dev", "tool 0.0.0 dev");
     try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
+
+    // same code, same build: nothing new in the history
+    const same = iso.run(tmp.dir, &.{ "tool", "-d" });
+    defer same.deinit();
+    try expectSuccess(same);
+
+    // changed code, a second build right after the first
+    try util.writeFile(tmp.dir, "build.sh", "sh build-real.sh \"$@\"; echo 'echo changed' >> \"out/$1\"\n");
+    try util.writeFile(tmp.dir, "build-real.sh", build_script);
+    const second = iso.run(tmp.dir, &.{ "tool", "--dev" });
+    defer second.deinit();
+    try expectSuccess(second);
 
     const history = iso.run(tmp.dir, &.{ "tool", "--history", "--dev" });
     defer history.deinit();
     try expectSuccess(history);
-    try expectContains(history.stderr, "* dev-");
-    try expectContains(history.stderr, "-dirty-");
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, history.stderr, " dev-"));
 
     const undo = iso.run(tmp.dir, &.{ "tool", "-ud" });
     defer undo.deinit();
     try expectSuccess(undo);
+    try expectInstalledOutput(tmp.dir, "bin/tool-dev", "tool 0.0.0 dev");
+
+    const undo_again = iso.run(tmp.dir, &.{ "tool", "-ud" });
+    defer undo_again.deinit();
+    try expectSuccess(undo_again);
     try testing.expect(!util.fileExists(tmp.dir, "bin/tool-dev"));
 }
 
-test "undo and history work by bin name from outside the repo" {
+test "undo and history work by name from outside the repo" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
-    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install.deinit();
-    try expectSuccess(install);
+    try expectReleased(iso, tmp.dir, &.{});
 
     var other = testing.tmpDir(.{});
     defer other.cleanup();
     try runCommand(other.dir, &.{ "git", "init", "-q" });
+    // a broken ii.zon where undo runs does not matter
+    try util.writeFile(other.dir, "ii.zon", ".{ .broken = ");
 
     const history = iso.run(other.dir, &.{ "tool", "--history" });
     defer history.deinit();
     try expectSuccess(history);
-    try expectContains(history.stderr, "* 1.0.0-");
+    try expectContains(history.stderr, "* 0.1.0-");
 
     const undo = iso.run(other.dir, &.{ "tool", "--undo" });
     defer undo.deinit();
@@ -756,76 +827,105 @@ test "undo and history work by bin name from outside the repo" {
     try expectContains(missing.stderr, "nope: not installed by ii");
 }
 
+test "listing targets shows what is installed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    const before = iso.run(tmp.dir, &.{});
+    defer before.deinit();
+    try expectSuccess(before);
+    try expectContains(before.stderr, "  tool  cmd   unreleased\n");
+
+    try expectReleased(iso, tmp.dir, &.{"--no-check"});
+    const dev = iso.run(tmp.dir, &.{ "tool", "--dev" });
+    defer dev.deinit();
+    try expectSuccess(dev);
+
+    const after = iso.run(tmp.dir, &.{});
+    defer after.deinit();
+    try expectSuccess(after);
+    try expectContains(after.stderr, "'next'  installed: 0.1.0-");
+    try expectContains(after.stderr, ", dev: dev-");
+}
+
 test "list shows everything installed" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
 
-    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install.deinit();
-    try expectSuccess(install);
-    const install_dev = iso.run(tmp.dir, &.{ "tool", "--install", "--dev" });
+    try expectReleased(iso, tmp.dir, &.{});
+    const install_dev = iso.run(tmp.dir, &.{ "tool", "--dev" });
     defer install_dev.deinit();
     try expectSuccess(install_dev);
 
     const list = iso.run(tmp.dir, &.{"--list"});
     defer list.deinit();
     try expectSuccess(list);
-    try expectContains(list.stderr, "  tool      1.0.0-");
+    try expectContains(list.stderr, "  tool      0.1.0-");
     try expectContains(list.stderr, "  tool-dev  dev-");
     try expectContains(list.stderr, iso.root);
 }
 
-test "installing a bin another repo installed needs --force" {
+test "installing over another repo's install needs --force, and undo hands it back" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
-    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install.deinit();
-    try expectSuccess(install);
+    try expectReleased(iso, tmp.dir, &.{});
 
     var other = testing.tmpDir(.{});
     defer other.cleanup();
     try setupToolRepo(other.dir);
     try writeRelease(other.dir, "9.0.0");
 
-    const refused = iso.run(other.dir, &.{ "tool", "--install" });
+    const refused = try releaseTool(iso, other.dir, &.{});
     defer refused.deinit();
     try testing.expectEqual(@as(?u8, 1), refused.code);
     try expectContains(refused.stderr, "tool: already installed by target tool in");
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 1.0.0 release");
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
 
-    const forced = iso.run(other.dir, &.{ "tool", "--install", "--force" });
-    defer forced.deinit();
-    try expectSuccess(forced);
-    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 9.0.0 release");
+    try expectReleased(iso, other.dir, &.{"--force"});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 9.0.1 release");
+
+    const undo = iso.run(tmp.dir, &.{ "tool", "--undo" });
+    defer undo.deinit();
+    try expectSuccess(undo);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+
+    // the first repo owns it again
+    try expectReleased(iso, tmp.dir, &.{});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.1 release");
 }
 
-test "undo will not touch a bin that was changed outside ii" {
+test "undo needs --trash or --backup for a file changed outside ii" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const iso = try Isolated.init(tmp.dir);
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
-    try writeRelease(tmp.dir, "1.0.0");
-    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
-    defer install.deinit();
-    try expectSuccess(install);
+    try expectReleased(iso, tmp.dir, &.{});
+    try expectReleased(iso, tmp.dir, &.{});
 
     try tmp.dir.deleteFile(io, "bin/tool");
     try util.writeExecutable(tmp.dir, "bin/tool", "#!/bin/sh\necho hand made\n");
 
-    const undo = iso.run(tmp.dir, &.{ "tool", "--undo" });
-    defer undo.deinit();
-    try testing.expectEqual(@as(?u8, 1), undo.code);
-    try expectContains(undo.stderr, "was changed outside ii, not touching it");
+    const refused = iso.run(tmp.dir, &.{ "tool", "--undo" });
+    defer refused.deinit();
+    try testing.expectEqual(@as(?u8, 1), refused.code);
+    try expectContains(refused.stderr, "exists and ii did not install it there (use --trash or --backup)");
     try expectInstalledOutput(tmp.dir, "bin/tool", "hand made");
+
+    const undo = iso.run(tmp.dir, &.{ "tool", "--undo", "--backup" });
+    defer undo.deinit();
+    try expectSuccess(undo);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+    try expectInstalledOutput(tmp.dir, "bin/tool.backup~", "hand made");
 }
 
 test "a corrupt installed.zon is an error and is left alone" {
@@ -847,6 +947,276 @@ test "a corrupt installed.zon is an error and is left alone" {
     try testing.expectEqualStrings(".{ .tool = ", content);
 }
 
+test "install puts back the recorded release, even with a dirty tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{});
+    try util.writeFile(tmp.dir, "wip.txt", "wip");
+
+    // still in the history: reused from the store
+    try tmp.dir.deleteFile(io, "bin/tool");
+    const reuse = iso.run(tmp.dir, &.{ "tool", "-i" });
+    defer reuse.deinit();
+    try expectSuccess(reuse);
+    try expectContains(reuse.stderr, "is already in the store");
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+
+    // undone until gone: built again from the tag
+    const undo = iso.run(tmp.dir, &.{ "tool", "--undo" });
+    defer undo.deinit();
+    try expectSuccess(undo);
+    try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
+    const rebuild = iso.run(tmp.dir, &.{ "tool", "-i" });
+    defer rebuild.deinit();
+    try expectSuccess(rebuild);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+}
+
+test "install builds the release from its tag, not from what is checked out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    // ii.zon in a subdir of the repo
+    try initGitRepo(tmp.dir);
+    try tmp.dir.createDirPath(io, "sub");
+    var sub = try tmp.dir.openDir(io, "sub", .{});
+    defer sub.close(io);
+    try util.writeFile(sub, "build.sh", build_script);
+    try writeConfig(sub, tool_config);
+    try commitAll(tmp.dir);
+    try expectReleased(iso, sub, &.{});
+
+    // unreleased changes after the tag, and no stored build to reuse
+    try util.writeFile(sub, "build.sh", "sh build-real.sh \"$@\"; echo 'echo unreleased' >> \"out/$1\"\n");
+    try util.writeFile(sub, "build-real.sh", build_script);
+    try commitAll(tmp.dir);
+    try tmp.dir.deleteTree(io, "store");
+    try tmp.dir.deleteFile(io, "bin/tool");
+
+    const install = iso.run(sub, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+
+    // the temporary worktree is gone
+    try testing.expect(!util.dirExists(tmp.dir, "store/worktrees/tool-v0.1.0"));
+    const worktrees = try gitOutput(tmp.dir, &.{ "worktree", "list" });
+    defer testing.allocator.free(worktrees);
+    try testing.expect(std.mem.indexOf(u8, worktrees, "tool-v0.1.0") == null);
+}
+
+test "install needs a release with a tag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    const no_release = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer no_release.deinit();
+    try testing.expectEqual(@as(?u8, 1), no_release.code);
+    try expectContains(no_release.stderr, "tool: no release in ii.re.zon");
+
+    try writeRelease(tmp.dir, "1.0.0");
+    const no_tag = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer no_tag.deinit();
+    try testing.expectEqual(@as(?u8, 1), no_tag.code);
+    try expectContains(no_tag.stderr, "tool: no tag tool-v1.0.0");
+    try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
+}
+
+test "a bin dir spelled through a symlink is the same bin dir" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, "store");
+    try tmp.dir.symLink(io, "../bin", "store/bin-link", .{});
+
+    try expectReleased(iso, tmp.dir, &.{ "--bin-dir", "store/bin-link" });
+    try expectReleased(iso, tmp.dir, &.{});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.1 release");
+}
+
+test "releasing on a detached HEAD warns" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try runCommand(tmp.dir, &.{ "git", "checkout", "-q", "--detach" });
+
+    const result = try releaseTool(iso, tmp.dir, &.{});
+    defer result.deinit();
+    try expectSuccess(result);
+    try expectContains(result.stderr, "HEAD is detached");
+}
+
+test "duplicate releases in ii.re.zon are an error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try setupToolRepo(tmp.dir);
+    try writeReleases(tmp.dir,
+        \\.{
+        \\    .{ .name = "tool", .version = "0.1.0", .desc = "a", .date = "26.01.02 03:04" },
+        \\    .{ .name = "tool", .version = "0.5.0", .desc = "b", .date = "26.01.02 03:04" },
+        \\}
+    );
+    const result = runIi(tmp.dir, &.{});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "ii.re.zon: tool is listed twice");
+}
+
+test "versions with leading zeros are refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r" }, "01.2.3\n1.2.3\nok\n");
+    defer result.deinit();
+    try expectSuccess(result);
+    try expectContains(result.stderr, "the version must look like 1.2.3 (no leading zeros)");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 1.2.3: ok");
+}
+
+test "release flags: --set-version, --no-check, and the push hint" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    const set = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.5.0", "--desc", "exact", "--no-check" });
+    defer set.deinit();
+    try expectSuccess(set);
+    try testing.expect(std.mem.indexOf(u8, set.stderr, "release check") == null);
+    try expectContains(set.stderr, "push the release with: git push --follow-tags");
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 2.5.0 release");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 2.5.0: exact");
+
+    const env = try util.readFile(tmp.dir, "env.txt");
+    defer testing.allocator.free(env);
+    try expectContains(env, "II_TARGET=tool\n");
+
+    const lower = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.4.9", "--desc", "x" });
+    defer lower.deinit();
+    try testing.expectEqual(@as(?u8, 1), lower.code);
+    try expectContains(lower.stderr, "--set-version 2.4.9 must be greater than the last release 2.5.0");
+}
+
+test "the store keeps the last 5 builds of each name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    for (0..7) |_| try expectReleased(iso, tmp.dir, &.{"--no-check"});
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.6 release");
+
+    const history = iso.run(tmp.dir, &.{ "tool", "--history" });
+    defer history.deinit();
+    try expectSuccess(history);
+    try testing.expectEqual(@as(usize, 5), std.mem.count(u8, history.stderr, " 0.1."));
+    try testing.expect(std.mem.indexOf(u8, history.stderr, "0.1.1-") == null);
+
+    var builds = try tmp.dir.openDir(io, "store/builds/tool", .{ .iterate = true });
+    defer builds.close(io);
+    var count: usize = 0;
+    var iter = builds.iterate();
+    while (try iter.next(io)) |_| count += 1;
+    try testing.expectEqual(@as(usize, 5), count);
+}
+
+test "installing into another bin dir than the last install is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{"--no-check"});
+
+    const result = try releaseTool(iso, tmp.dir, &.{ "--bin-dir", "store/other-bin" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "tool: installed in ");
+    try expectContains(result.stderr, "(--undo it there until it is gone first)");
+}
+
+test "install builds with the ii.zon at the tag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{"--no-check"});
+
+    // after the release, the release args break
+    try writeConfig(tmp.dir, toolConfigWithRelease(
+        \\"sh", "-c", "exit 1"
+    , ""));
+    try commitAll(tmp.dir);
+    try tmp.dir.deleteTree(io, "store");
+    try tmp.dir.deleteFile(io, "bin/tool");
+
+    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+}
+
+test "a rollback says so when a git hook changed files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try util.writeExecutable(tmp.dir, ".git/hooks/pre-commit", "#!/bin/sh\necho '# hook' >> build.sh\ngit add build.sh\nexit 1\n");
+
+    const result = try releaseTool(iso, tmp.dir, &.{"--no-check"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "files changed during the release (a git hook?)");
+    try expectContains(result.stderr, "build.sh");
+    // nothing is left staged
+    const staged = try gitOutput(tmp.dir, &.{ "diff", "--cached", "--name-only" });
+    defer testing.allocator.free(staged);
+    try testing.expectEqualStrings("", staged);
+}
+
+test "a failed copy into the bin dir is not recorded" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{"--no-check"});
+
+    try runCommand(tmp.dir, &.{ "chmod", "555", "bin" });
+    defer runCommand(tmp.dir, &.{ "chmod", "755", "bin" }) catch {};
+    const result = try releaseTool(iso, tmp.dir, &.{"--no-check"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "tool: could not install");
+    try runCommand(tmp.dir, &.{ "chmod", "755", "bin" });
+
+    const history = iso.run(tmp.dir, &.{ "tool", "--history" });
+    defer history.deinit();
+    try expectSuccess(history);
+    try expectContains(history.stderr, "* 0.1.0-");
+    try testing.expect(std.mem.indexOf(u8, history.stderr, "0.1.1-") == null);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+}
+
 test "conflicting and misplaced flags are errors" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -854,12 +1224,29 @@ test "conflicting and misplaced flags are errors" {
     defer iso.deinit();
 
     const cases = [_]struct { args: []const []const u8, message: []const u8 }{
-        .{ .args = &.{ "tool", "--install", "--undo" }, .message = "can't be combined" },
-        .{ .args = &.{ "tool", "--dev" }, .message = "--dev goes with" },
-        .{ .args = &.{ "tool", "--force" }, .message = "--force goes with --install" },
-        .{ .args = &.{ "tool", "--list" }, .message = "--list takes no targets" },
+        .{ .args = &.{ "tool", "--release", "--undo" }, .message = "can't be combined" },
+        .{ .args = &.{ "tool", "--dev", "--release" }, .message = "--dev can't be combined" },
+        .{ .args = &.{ "tool", "--force" }, .message = "--force goes with --release, --install, or --dev" },
+        .{ .args = &.{ "tool", "-i", "-d" }, .message = "--dev can't be combined" },
+        .{ .args = &.{ "tool", "-i", "-r" }, .message = "can't be combined" },
         .{ .args = &.{"--install"}, .message = "--install needs a target" },
+        .{ .args = &.{ "tool", "--trash" }, .message = "--trash and --backup go with" },
+        .{ .args = &.{ "tool", "-u", "-t", "-b" }, .message = "--trash and --backup can't be combined" },
+        .{ .args = &.{"--dev"}, .message = "--dev needs a target" },
+        .{ .args = &.{ "tool", "-r", "--desc", "--minor" }, .message = "--desc value can't start with '-'" },
+        .{ .args = &.{ "tool", "-r", "--desc", "two\nlines" }, .message = "--desc must be one line" },
+        .{ .args = &.{ "tool", "--list" }, .message = "--list takes no targets" },
+        .{ .args = &.{"--release"}, .message = "--release needs a target" },
         .{ .args = &.{"--bin-dir"}, .message = "--bin-dir value missing" },
+        .{ .args = &.{ "tool", "--patch", "--minor", "-r" }, .message = "--major, --minor, --patch, and --set-version can't be combined" },
+        .{ .args = &.{ "tool", "-r", "--set-version", "1.02.0" }, .message = "--set-version 1.02.0: the version must look like 1.2.3" },
+        .{ .args = &.{ "tool", "--set-version", "1.0.0" }, .message = "go with --release" },
+        .{ .args = &.{ "tool", "--no-check" }, .message = "--no-check goes with --release" },
+        .{ .args = &.{ "tool", "--patch" }, .message = "--major, --minor, --patch, --set-version, and --desc go with --release" },
+        .{ .args = &.{ "tool", "--desc", "x", "--dev" }, .message = "go with --release" },
+        .{ .args = &.{ "aa", "bb", "-r", "--patch" }, .message = "release one target at a time" },
+        .{ .args = &.{ "tool", "-r", "--desc", " " }, .message = "--desc can't be empty" },
+        .{ .args = &.{ "tool", "-r", "--desc" }, .message = "--desc value missing" },
     };
     for (cases) |case| {
         const result = iso.run(tmp.dir, case.args);
@@ -922,22 +1309,20 @@ fn expectGitUnchanged(dir: std.Io.Dir, head_before: []const u8) !void {
     try expectGitOutput(dir, &.{ "status", "--porcelain" }, "");
 }
 
-fn toolConfigWithRelease(comptime release_args: []const u8, comptime extra: []const u8) []const u8 {
-    return 
+fn toolConfigWithRelease(comptime release_args: []const u8, comptime test_args: []const u8) []const u8 {
+    return
     \\.{
-    \\    .targets = .{
-    \\        .tool = .{
-    \\            .lang = .cmd,
-    \\            .out = "out/tool",
-    \\            .variants = .{
-    \\                .dev = .{ .args = .{ "sh", "build.sh", "tool" } },
-    \\                .release = .{ .args = .{ 
+    \\    .{
+    \\        .name = "tool",
+    \\        .lang = .cmd,
+    \\        .out = "out/tool",
+    \\        .dev = .{ "sh", "build.sh", "tool" },
+    \\        .release = .{ 
     ++ release_args ++
-        \\ } },
-        \\            },
-        \\
-    ++ extra ++
-        \\        },
+        \\ },
+        \\        .@"test" = .{ 
+    ++ test_args ++
+        \\ },
         \\    },
         \\}
         \\
@@ -947,7 +1332,7 @@ fn toolConfigWithRelease(comptime release_args: []const u8, comptime extra: []co
 fn setupRepoWithConfig(dir: std.Io.Dir, config: []const u8) !void {
     try initGitRepo(dir);
     try util.writeFile(dir, "build.sh", build_script);
-    try util.writeFile(dir, "ii.zon", config);
+    try writeConfig(dir, config);
     try commitAll(dir);
 }
 
@@ -965,8 +1350,9 @@ test "release prompts, commits, tags, builds with the commit, and installs" {
     try expectContains(result.stderr, "tool version [0.1.0]: ");
     try expectContains(result.stderr, "tool: released 0.1.0");
 
-    const release_file = try util.readFile(tmp.dir, "ii-release.zon");
+    const release_file = try util.readFile(tmp.dir, "ii.re.zon");
     defer testing.allocator.free(release_file);
+    try expectContains(release_file, ".spec = 1");
     try expectContains(release_file, ".version = \"0.1.0\"");
     try expectContains(release_file, ".desc = \"first cut\"");
 
@@ -1005,6 +1391,52 @@ test "release defaults to the next patch and re-asks for bad versions" {
     try expectContains(result.stderr, "a short description is needed");
     try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 1.2.4: fixes");
     try testing.expect(try tagExists(tmp.dir, "tool-v1.2.4"));
+}
+
+test "release flags bump the version and set the desc without prompting" {
+    const cases = [_]struct { flag: []const u8, version: []const u8 }{
+        .{ .flag = "--major", .version = "2.0.0" },
+        .{ .flag = "--minor", .version = "1.3.0" },
+        .{ .flag = "--patch", .version = "1.2.4" },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const iso = try Isolated.init(tmp.dir);
+        defer iso.deinit();
+        try setupToolRepo(tmp.dir);
+        try writeRelease(tmp.dir, "1.2.3");
+
+        // empty stdin: any prompt would fail
+        const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", case.flag, "--desc", "no prompts" }, "");
+        defer result.deinit();
+        try expectSuccess(result);
+        const subject = try std.fmt.allocPrint(testing.allocator, "tool {s}: no prompts", .{case.version});
+        defer testing.allocator.free(subject);
+        try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, subject);
+    }
+}
+
+test "a release flag given alone still prompts for the rest" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+
+    // no release yet: any bump gives 0.1.0
+    const minor = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--major" }, "asked\n");
+    defer minor.deinit();
+    try expectSuccess(minor);
+    try expectContains(minor.stderr, "tool version: 0.1.0\n");
+    try expectContains(minor.stderr, "tool desc: ");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.0: asked");
+
+    const desc = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "given" }, "\n");
+    defer desc.deinit();
+    try expectSuccess(desc);
+    try expectContains(desc.stderr, "tool version [0.1.1]: ");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.1: given");
 }
 
 test "release without a desc changes nothing" {
@@ -1047,7 +1479,7 @@ test "a failed check build or test commits nothing" {
     try setupRepoWithConfig(tmp.dir, toolConfigWithRelease(
         \\"sh", "build.sh", "tool"
     ,
-        \\            .test_args = .{ "sh", "-c", "exit 4" },
+        \\"sh", "-c", "exit 4"
     ));
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
@@ -1077,7 +1509,7 @@ test "a failed real build rolls back the release commit and tag" {
         \\"sh", "-c", "test \"$II_COMMIT\" = pending && sh build.sh tool"
     , ""));
     try writeRelease(tmp.dir, "1.0.0");
-    const original = try util.readFile(tmp.dir, "ii-release.zon");
+    const original = try util.readFile(tmp.dir, "ii.re.zon");
     defer testing.allocator.free(original);
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
@@ -1090,7 +1522,7 @@ test "a failed real build rolls back the release commit and tag" {
     try expectGitUnchanged(tmp.dir, head);
     try testing.expect(!try tagExists(tmp.dir, "tool-v1.0.1"));
 
-    const after = try util.readFile(tmp.dir, "ii-release.zon");
+    const after = try util.readFile(tmp.dir, "ii.re.zon");
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(original, after);
     try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
@@ -1114,7 +1546,7 @@ test "a build that changes tracked files stops the release" {
     try expectContains(result.stderr, "tool: the build changed files tracked by git, nothing was committed");
     try expectContains(result.stderr, "M README.txt");
     try expectGitOutput(tmp.dir, &.{ "rev-parse", "HEAD" }, head);
-    try testing.expect(!util.fileExists(tmp.dir, "ii-release.zon"));
+    try testing.expect(!util.fileExists(tmp.dir, "ii.re.zon"));
 }
 
 test "an existing tag stops the release before building" {
@@ -1142,22 +1574,29 @@ test "releasing several targets commits each and stops at a failure" {
     defer iso.deinit();
     try setupRepoWithConfig(tmp.dir,
         \\.{
-        \\    .targets = .{
-        \\        .aa = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/aa",
-        \\            .variants = .{ .dev = .{ .args = .{ "sh", "build.sh", "aa" } }, .release = .{ .args = .{ "sh", "build.sh", "aa" } } },
-        \\        },
-        \\        .bb = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/bb",
-        \\            .variants = .{ .dev = .{ .args = .{ "sh", "-c", "exit 1" } }, .release = .{ .args = .{ "sh", "-c", "exit 1" } } },
-        \\        },
-        \\        .cc = .{
-        \\            .lang = .cmd,
-        \\            .out = "out/cc",
-        \\            .variants = .{ .dev = .{ .args = .{ "sh", "build.sh", "cc" } }, .release = .{ .args = .{ "sh", "build.sh", "cc" } } },
-        \\        },
+        \\    .{
+        \\        .name = "aa",
+        \\        .lang = .cmd,
+        \\        .out = "out/aa",
+        \\        .dev = .{ "sh", "build.sh", "aa" },
+        \\        .release = .{ "sh", "build.sh", "aa" },
+        \\        .@"test" = .{},
+        \\    },
+        \\    .{
+        \\        .name = "bb",
+        \\        .lang = .cmd,
+        \\        .out = "out/bb",
+        \\        .dev = .{ "sh", "-c", "exit 1" },
+        \\        .release = .{ "sh", "-c", "exit 1" },
+        \\        .@"test" = .{},
+        \\    },
+        \\    .{
+        \\        .name = "cc",
+        \\        .lang = .cmd,
+        \\        .out = "out/cc",
+        \\        .dev = .{ "sh", "build.sh", "cc" },
+        \\        .release = .{ "sh", "build.sh", "cc" },
+        \\        .@"test" = .{},
         \\    },
         \\}
         \\

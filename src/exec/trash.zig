@@ -137,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
         };
 
         // Capture absolute original path before trashing.
-        const original_path = try ctx.cwd.realpathZ(ctx.arena, path);
+        const original_path = try ctx.cwd.absolutePathZ(ctx.arena, path);
 
         const trash_path = ctx.cwd.trashAt(ctx.arena, ctx.trash_paths, path, stat.kind) catch |err| switch (err) {
             else => ctx.reporter.PANIC_WITH_REPORT("unexpected error: {t}", .{err}),
@@ -159,11 +159,11 @@ pub fn main(init: std.process.Init) !void {
         };
 
         // Record undo metadata for this file.
-        const abs_trash_path = try ctx.cwd.realpathZ(ctx.arena, trash_path);
+        const abs_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
         // not every trashed item gets a .trashinfo (macOS: items on other volumes)
         const trashinfo_path = try util.trashinfo.filepathAt(ctx.arena, ctx.trash_paths.info_dir, std.fs.path.basename(trash_path));
         const abs_trashinfo_path: []const u8 = if (try ctx.cwd.statNoFollow(trashinfo_path) != null)
-            try ctx.cwd.realpathZ(ctx.arena, trashinfo_path)
+            try ctx.cwd.absolutePathZ(ctx.arena, trashinfo_path)
         else
             "";
         try undo_files.append(ctx.arena, .{

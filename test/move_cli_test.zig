@@ -684,3 +684,23 @@ test "short flag -u works for move undo" {
     try testing.expect(util.fileExists(tmp.dir, "short.txt"));
     try testing.expect(!util.fileExists(tmp.dir, "moved.txt"));
 }
+
+test "move refuses a dest that is the src through a symlinked dir" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try util.writeFile(tmp.dir, "real/f.txt", "precious");
+    try tmp.dir.symLink(io, "real", "link", .{});
+
+    // with --trash the dest would be trashed first, which is the src itself
+    const result = runMoveWithEnv(tmp.dir, &.{ "--trash", "real/f.txt", "link/f.txt" }, &.{
+        .{ .key = "SAFEUTILS_TRASH_DIR", .value = "tr/files" },
+        .{ .key = "SAFEUTILS_TRASH_INFO_DIR", .value = "tr/info" },
+    });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "src and dest cannot be same location") != null);
+    const content = try util.readFile(tmp.dir, "real/f.txt");
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings("precious", content);
+}

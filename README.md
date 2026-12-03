@@ -140,68 +140,132 @@ Usage: ii (target..) (--flags)
 
   ii                        List targets and their current release.
   ii target..               Dev build each target, in order. Does not install.
+  ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
 
   Release:
     ii target.. --release   Ask for each target's new version and desc, then for
                             each target: build with II_COMMIT=pending and run
-                            .test_args, commit ii-release.zon as
+                            .@"test", commit ii.re.zon as
                             "<target> <version>: <desc>", tag <target>-v<version>,
-                            build again with the real commit, and install.
+                            build again with the real commit, and install it.
+                            Installs only ever come from a release, never from
+                            whatever is checked out (except --dev, as <name>-dev).
                             If that build fails, the commit and tag are removed.
                             Needs a clean working tree. Never pushes.
+    ii target --release --patch --desc "fix x"
+                            Skip the prompts: bump the last release with
+                            --major, --minor, or --patch (or --set-version 1.2.3),
+                            and set --desc.
+                            One target only. A missing one is still asked for.
+                            The first release is always 0.1.0.
 
   Install:
-    ii target.. --install   Build the release recorded in ii-release.zon at HEAD
-                            and install it. Needs a clean working tree.
-    ii target.. -i --dev    Dev build and install as <bin>-dev, next to <bin>.
+    ii target.. --install   Install the release recorded in ii.re.zon, built from
+                            its tag in a temporary git worktree with the ii.zon
+                            at that tag (or reused from the store). What is
+                            checked out doesn't matter.
 
-    Each build is kept in the store and <bin dir>/<bin> is a symlink to it.
-    A file already at <bin dir>/<bin> that ii did not install is moved into
-    the store, and --undo puts it back.
+  Installed files:
+    <bin dir>/<name> is a copy of the build. Every installed build is kept in
+    the store with its sha256, so ii knows the files it put there. A file ii
+    did not install is never replaced unless --trash or --backup is given.
+    The store keeps the last 5 builds of each name, so --undo goes back 5.
 
-  Undo and History: (target can also be an installed bin name, from any dir)
-    ii target.. --undo      Point <bin> back at the previous installed version.
+  Undo and History: (target is an installed name, from any dir)
+    ii target.. --undo      Put back the previously installed version.
     ii target.. --history   List the installed versions, newest first.
     ii --list               List everything ii has installed.
 
-  Builds run from the ii.zon dir with these env vars set, to stamp the binary:
-    II_VERSION II_DESC II_DATE II_COMMIT II_DIRTY II_VARIANT
-
   ii.zon:
     .{
-        .targets = .{
-            .trash = .{
-                .lang = .zig,  // .zig (zig build) .rust (cargo build) .cmd (args as argv)
-                .variants = .{
-                    .dev = .{ .args = .{ "install-trash" } },
-                    .release = .{ .args = .{ "install-trash", "-Doptimize=ReleaseSafe" } },
-                },
-                // optional: .bin = "trash", .out = "zig-out/bin/trash",
-                //   .test_args = .{ "test" }  (zig build test, cargo test, or argv for .cmd)
-            },
+      .spec = 1,  // file format version, so a future ii can migrate it
+      .targets = .{
+        .{
+            .name = "trash",  // the target and installed bin name
+            .lang = .zig,     // .zig (zig build) .rust (cargo) .cmd (args as argv)
+            .dev = .{"install-trash"},
+            .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-trash"},  // run before a release, .{} for none
+            // .cmd only: .out = "out/trash",  // where the build leaves the binary
         },
+      },
     }
-  Default variant args:
-    zig   dev: (none)          release: -Doptimize=ReleaseSafe
-    rust  dev: --bin <bin>     release: --release --bin <bin>
-    cmd   dev and release must be set
-  Default .out:
-    zig   zig-out/bin/<bin>
-    rust  target/<debug|release>/<bin>
-    cmd   must be set
+  .dev, .release, and .@"test" are args for `zig build`, `cargo`, or the
+  whole argv for .cmd. With .rust and .cmd, .dev and .release can't be empty.
+  Every build runs from the ii.zon dir.
+
+  Setting up a zig build:
+    ii runs `zig build <args> -p <dir> -Dii-target=<name> -Dii-version=<v>
+    -Dii-desc=<d> -Dii-date=<d> -Dii-commit=<c> -Dii-dirty=<bool>` and
+    installs <dir>/bin/<name>. The tests get the same -Dii-* options. build.zig must:
+      - declare all six ii-* options (zig refuses -D options it doesn't know)
+      - stamp version, desc, and date only into the exe named by ii-target,
+        and commit and dirty into every exe
+      - have a step for each target that builds and installs only that exe
+        as bin/<name> (like `install-<name>`), and a step that runs only
+        its tests (like `test-<name>`), for .dev, .release, and .@"test"
+      - not set the prefix, ii sets it so zig-out is left alone
+      - not read git, the clock, or env vars for the stamp: zig caches the
+        configure step on the -D options, a plain `zig build` stays cached
+    For example:
+      const ii_target = b.option([]const u8, "ii-target", "set by ii");
+      const ii_version = b.option([]const u8, "ii-version", "set by ii") orelse "0.0.0";
+      const ii_desc = b.option([]const u8, "ii-desc", "set by ii") orelse "dev";
+      const ii_date = b.option([]const u8, "ii-date", "set by ii") orelse "dev";
+      const ii_commit = b.option([]const u8, "ii-commit", "set by ii") orelse "dev";
+      const ii_dirty = b.option(bool, "ii-dirty", "set by ii") orelse false;
+      // for each exe: stamped = ii_target == null or ii_target == exe name
+      const options = b.addOptions();
+      options.addOption([]const u8, "version", if (stamped) ii_version else "0.0.0");
+      exe.root_module.addOptions("build_option", options);
+      const install = b.step("install-trash", "Build and install trash");
+      install.dependOn(&b.addInstallArtifact(exe, .{}).step);
+
+  Setting up a rust build:
+    ii runs `cargo <args> --message-format=json-render-diagnostics` with the
+    stamp in env vars, and installs the executable cargo reports: the only one,
+    or the one named <name>. So:
+      - .dev and .release are `build` commands, like .{ "build", "--bin", "x" }
+        or .{ "build", "--release", "--manifest-path", "sub/Cargo.toml" }
+      - if the build makes several executables, add `--bin <name>`
+      - read the stamp at compile time, cargo rebuilds when it changes:
+          const VERSION: &str = match option_env!("II_VERSION") {
+              Some(v) => v,
+              None => "0.0.0",
+          };
+      - print II_VERSION in --version, not CARGO_PKG_VERSION: ii never
+        changes Cargo.toml
+    The env vars: II_TARGET II_VERSION II_DESC II_DATE II_COMMIT
+    II_DIRTY (1 or 0) II_VARIANT (dev or release). A plain `cargo build`
+    has none of them.
+
+  Setting up a cmd build:
+    ii runs the args as a command with the same env vars, then installs .out.
 
   Flags:
   -r --release        Make a new release of each target and install it.
-  -i --install        Install the release build of each target.
-  -d --dev            With --install, --undo, --history: use the dev build, <bin>-dev.
+  --major             With --release: bump the major version, 1.2.3 > 2.0.0.
+  --minor             With --release: bump the minor version, 1.2.3 > 1.3.0.
+  --patch             With --release: bump the patch version, 1.2.3 > 1.2.4.
+  --set-version x.y.z With --release: release exactly this version.
+  --desc text         With --release: the release desc.
+  --no-check          With --release: skip the check build and .@"test", commit
+                      and tag right away. The commit and tag are still removed
+                      if the build fails.
+  -i --install        Install the recorded release of each target.
+  -d --dev            Install a dev build as <name>-dev. With --undo, --history:
+                      use <name>-dev.
   -u --undo           Undo the last install of each target.
   --history           List the installed versions of each target.
   -l --list           List everything ii has installed.
-  --force             With --install or --release: install over a <bin> that
+  --force             With --release, --install, --dev: install over a <name> that
                       another repo's target installed.
+  -t --trash          With --release, --install, --dev, --undo: trash a file at <name>
+                      that ii did not install.
+  -b --backup         Same, but move it to <name>.backup~.
   --bin-dir dir       Install dir. env: SAFEUTILS_II_BIN_DIR (default: ~/.local/bin)
-  --store-dir dir     Version store and install history.
-                      env: SAFEUTILS_II_STORE_DIR (default: $XDG_DATA_HOME/safeutils/ii)
+  --store-dir dir     Install history and every installed build.
+                      env: SAFEUTILS_II_STORE_DIR (default: $XDG_DATA_HOME/ii)
   -s --silent         Only print errors and build tool output.
   -v --version        Print version.
   -h --help           Display this help.

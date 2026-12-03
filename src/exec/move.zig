@@ -266,8 +266,8 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
         real_dest_path = try std.fmt.bufPrintSentinel(&rename_buffer, "{s}{s}", .{ real_dest_path, file_name }, 0);
     }
 
-    const abs_src = try ctx.cwd.realpathZ(ctx.arena, src_path);
-    const abs_dest = try ctx.cwd.realpathZ(ctx.arena, real_dest_path);
+    const abs_src = try ctx.cwd.absolutePathZ(ctx.arena, src_path);
+    const abs_dest = try ctx.cwd.absolutePathZ(ctx.arena, real_dest_path);
     var undo = MoveUndoData{
         .src_path = abs_src,
         .dest_path = abs_dest,
@@ -283,16 +283,16 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
             .NoClobber => ctx.reporter.PANIC_WITH_REPORT("NoClobber should be unreachable", .{}),
             .Trash => {
                 const trash_path = try ctx.cwd.trash(ctx.arena, real_dest_path, dest_stat.kind);
-                undo.clobber_trash_path = try ctx.cwd.realpathZ(ctx.arena, trash_path);
+                undo.clobber_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
                 undo.clobber_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trash_path);
                 if (!ctx.flag_silent) try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ real_dest_path, basename(trash_path) });
             },
             .Backup => {
                 const path_destinaton_backup = try util.fmtZ(ctx.arena, "{s}.backup~", .{real_dest_path});
-                undo.clobber_backup_path = try ctx.cwd.realpathZ(ctx.arena, path_destinaton_backup);
+                undo.clobber_backup_path = try ctx.cwd.absolutePathZ(ctx.arena, path_destinaton_backup);
                 if (try ctx.cwd.statNoFollow(path_destinaton_backup)) |backup_stat| {
                     const trash_path = try ctx.cwd.trash(ctx.arena, path_destinaton_backup, backup_stat.kind);
-                    undo.clobber_backup_trash_path = try ctx.cwd.realpathZ(ctx.arena, trash_path);
+                    undo.clobber_backup_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
                     undo.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trash_path);
                     if (!ctx.flag_silent) try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ path_destinaton_backup, basename(trash_path) });
                 }

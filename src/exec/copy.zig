@@ -174,9 +174,9 @@ fn expandSources(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]const
             }
             const dest_name = dest: {
                 if (should_join_src_to_dest) {
-                    break :dest try ctx.cwd.realpathZ(ctx.arena, try path.joinZ(ctx.arena, &.{ dest_input, path.basename(src_path) }));
+                    break :dest try ctx.cwd.absolutePathZ(ctx.arena, try path.joinZ(ctx.arena, &.{ dest_input, path.basename(src_path) }));
                 } else {
-                    break :dest try ctx.cwd.realpathZ(ctx.arena, dest_input);
+                    break :dest try ctx.cwd.absolutePathZ(ctx.arena, dest_input);
                 }
             };
             try copy_list.append(ctx.arena, .{
@@ -337,7 +337,7 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Ki
             .Trash => {
                 if (!is_merge_dir) {
                     const trashpath = try ctx.cwd.trash(ctx.arena, clobber_path, stat.kind);
-                    result.clobber_trash_path = try ctx.cwd.realpathZ(ctx.arena, trashpath);
+                    result.clobber_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trashpath);
                     result.clobber_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trashpath);
                     try ctx.reporter.pushWarning("trashed: $trash/{s}", .{path.basename(trashpath)});
                 }
@@ -345,10 +345,10 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Ki
             .Backup => {
                 if (!is_merge_dir) {
                     const backup_path = try util.fmt(ctx.arena, "{s}.backup~", .{clobber_path});
-                    result.clobber_backup_path = try ctx.cwd.realpathZ(ctx.arena, backup_path);
+                    result.clobber_backup_path = try ctx.cwd.absolutePathZ(ctx.arena, backup_path);
                     if (try ctx.cwd.statNoFollow(backup_path)) |backup_stat| {
                         const trashpath = try ctx.cwd.trash(ctx.arena, backup_path, backup_stat.kind);
-                        result.clobber_backup_trash_path = try ctx.cwd.realpathZ(ctx.arena, trashpath);
+                        result.clobber_backup_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trashpath);
                         result.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trashpath);
                         try ctx.reporter.pushWarning("trashed: $trash/{s}", .{path.basename(trashpath)});
                     }
@@ -375,7 +375,7 @@ fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: [
     util.assert(copy_list.len == dir_created_list.len);
     var undo_list = std.ArrayList(CopyUndoData).initCapacity(ctx.arena, copy_list.len) catch return;
     for (copy_list, 0..) |item, i| {
-        const abs_dest = ctx.cwd.realpathZ(ctx.arena, item.dest) catch return;
+        const abs_dest = ctx.cwd.absolutePathZ(ctx.arena, item.dest) catch return;
         const cr = clobber_results[i];
         undo_list.append(ctx.arena, .{
             .dest_path = abs_dest,

@@ -139,7 +139,7 @@ pub fn trashinfoWriteAt(self: WorkDir, allocator: Allocator, trash_paths: TrashP
     // resolve original_path relative to self.dir (not process cwd) so
     // trashinfo records the correct absolute path even when WorkDir is
     // not the process cwd.
-    const absolute_original_path = try self.realpathZ(arena, original_path);
+    const absolute_original_path = try self.absolutePathZ(arena, original_path);
 
     // macOS: record the trashed item's inode so a stale .trashinfo (its item was
     // emptied or put back by Finder, then an unrelated item took the same
@@ -170,7 +170,7 @@ pub fn trashAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, pat
             // runtime check (not comptime os) so the error set is the same on every os
             if (trash_paths.use_system_trash) {
                 // resolve before trashing, path no longer exists afterwards
-                const original_path = try self.realpathZ(allocator, path);
+                const original_path = try self.absolutePathZ(allocator, path);
                 if (try self.trashWithSystemCommand(allocator, path)) |trash_path| {
                     // other volumes trash into their own /Volumes/X/.Trashes/<uid>,
                     // revert and fetch only look in files_dir, so only those get a .trashinfo
@@ -180,6 +180,10 @@ pub fn trashAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, pat
                     return trash_path;
                 }
             }
+
+            // a fresh system (or a custom trash dir) may not have the trash dirs yet
+            try self.dir.createDirPath(self.io, trash_paths.files_dir);
+            try self.dir.createDirPath(self.io, trash_paths.info_dir);
 
             const file_name = std.fs.path.basename(path);
 
@@ -214,7 +218,7 @@ pub const MACOS_TRASH_EXE = "/usr/bin/trash";
 /// trash `path` with the macOS trash command, returns the absolute path the
 /// item was moved to, or null when the command is not installed.
 fn trashWithSystemCommand(self: WorkDir, allocator: Allocator, path: []const u8) !?[]const u8 {
-    const absolute_path = try self.realpathZ(allocator, path);
+    const absolute_path = try self.absolutePathZ(allocator, path);
     const result = std.process.run(allocator, self.io, .{
         .argv = &.{ MACOS_TRASH_EXE, "-v", absolute_path },
         .stdout_limit = .limited(16 * 1024),
@@ -273,7 +277,10 @@ test "parseSystemTrashOutput" {
     try std.testing.expect(parseSystemTrashOutput("garbage\n", "x") == null);
 }
 
-pub fn realpathZ(self: WorkDir, allocator: Allocator, path: []const u8) ![:0]const u8 {
+/// `path` made absolute against the cwd and cleaned up (`.` and `..` removed).
+/// Symlinks are not resolved and the path doesn't need to exist, which is what
+/// callers want for files about to be created, moved, or trashed.
+pub fn absolutePathZ(self: WorkDir, allocator: Allocator, path: []const u8) ![:0]const u8 {
     if (std.fs.path.isAbsolute(path)) {
         var result_sa = util.StackFilepathAllocator.empty;
         const result = try std.fs.path.resolve(result_sa.allocatorInvalidatePrevious(), &.{path});
@@ -288,29 +295,30 @@ pub fn realpathZ(self: WorkDir, allocator: Allocator, path: []const u8) ![:0]con
 }
 
 /// check if two paths resolve to same location on the filesystem
+/// true when both paths name the same place. Each path's parent dir is resolved
+/// with symlinks followed, so `link/f` and `real/f` match when link -> real.
+/// The last component is not followed: a symlink and its target are different.
 pub fn isPathSameLocation(self: WorkDir, path_a: []const u8, path_b: []const u8) !bool {
-    var buffer: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var buffer: [8 * std.fs.max_path_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buffer);
     const arena = fba.allocator();
 
     var cwd_path_buffer: util.FilepathBuffer = undefined;
     const cwd_path = try self.realpathDir(&cwd_path_buffer);
-    const resolve_a = blk_a: {
-        if (std.fs.path.isAbsolute(path_a)) {
-            break :blk_a try std.fs.path.resolve(arena, &.{path_a});
-        } else {
-            break :blk_a try std.fs.path.resolve(arena, &.{ cwd_path, path_a });
-        }
-    };
-    const resolve_b = blk_b: {
-        if (std.fs.path.isAbsolute(path_b)) {
-            break :blk_b try std.fs.path.resolve(arena, &.{path_b});
-        } else {
-            break :blk_b try std.fs.path.resolve(arena, &.{ cwd_path, path_b });
-        }
-    };
-
+    const resolve_a = try self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path_a }));
+    const resolve_b = try self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path_b }));
     return std.mem.eql(u8, resolve_a, resolve_b);
+}
+
+/// `absolute_path` with its parent dir's symlinks resolved, or unchanged when
+/// the parent dir doesn't exist
+fn resolveParent(self: WorkDir, arena: Allocator, absolute_path: []const u8) ![]const u8 {
+    const parent = std.fs.path.dirname(absolute_path) orelse return absolute_path;
+    const real_parent = self.dir.realPathFileAlloc(self.io, parent, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return absolute_path,
+    };
+    return std.fs.path.join(arena, &.{ real_parent, std.fs.path.basename(absolute_path) });
 }
 
 pub fn filepathOpen(self: WorkDir, filepath: []const u8, open_flags: Io.Dir.OpenFileOptions) !Io.File {

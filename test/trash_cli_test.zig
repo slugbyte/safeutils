@@ -287,6 +287,20 @@ test "TEST: cli trash dir overrides env trash dir" {
     try testing.expect(!util.fileExists(tmp.dir, "env/info/world.txt.trashinfo"));
 }
 
+test "TEST: trash creates a missing trash dir" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "fresh.txt", "fresh");
+    const result = runTrash(tmp.dir, &.{ "--trash-dir", "new/files", "--trash-info-dir", "new/info", "fresh.txt" });
+    defer result.deinit();
+
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(util.fileExists(tmp.dir, "new/files/fresh.txt"));
+    try testing.expect(util.fileExists(tmp.dir, "new/info/fresh.txt.trashinfo"));
+    try testing.expect(!util.fileExists(tmp.dir, "fresh.txt"));
+}
+
 test "TEST: env trash dir override controls trash destination" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
 

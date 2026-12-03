@@ -1,46 +1,42 @@
 // targets for `ii`, see `ii --help`
 // each builds only its own exe (install-<name>) and runs only its own tests (test-<name>)
 .{
+    .spec = 1,
     .targets = .{
-        .trash = .{
+        .{
+            .name = "trash",
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{"install-trash"} },
-                .release = .{ .args = .{ "install-trash", "-Doptimize=ReleaseSafe" } },
-            },
-            .test_args = .{"test-trash"},
+            .dev = .{"install-trash"},
+            .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-trash"},
         },
-        .copy = .{
+        .{
+            .name = "copy",
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{"install-copy"} },
-                .release = .{ .args = .{ "install-copy", "-Doptimize=ReleaseSafe" } },
-            },
-            .test_args = .{"test-copy"},
+            .dev = .{"install-copy"},
+            .release = .{ "install-copy", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-copy"},
         },
-        .move = .{
+        .{
+            .name = "move",
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{"install-move"} },
-                .release = .{ .args = .{ "install-move", "-Doptimize=ReleaseSafe" } },
-            },
-            .test_args = .{"test-move"},
+            .dev = .{"install-move"},
+            .release = .{ "install-move", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-move"},
         },
-        .@"repo-open" = .{
+        .{
+            .name = "repo-open",
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{"install-repo-open"} },
-                .release = .{ .args = .{ "install-repo-open", "-Doptimize=ReleaseSafe" } },
-            },
-            .test_args = .{"test-repo-open"},
+            .dev = .{"install-repo-open"},
+            .release = .{ "install-repo-open", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-repo-open"},
         },
-        .ii = .{
+        .{
+            .name = "ii",
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{"install-ii"} },
-                .release = .{ .args = .{ "install-ii", "-Doptimize=ReleaseSafe" } },
-            },
-            .test_args = .{"test-ii"},
+            .dev = .{"install-ii"},
+            .release = .{ "install-ii", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-ii"},
         },
     },
 }

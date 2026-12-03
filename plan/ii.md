@@ -1,45 +1,55 @@
 # ii
-> created: 2026-12-02
+> created: 2026-12-02, redesigned: 2026-12-03
 
 ## Summary
 
-A new safeutils executable, `ii`, that builds the Zig and Rust CLIs in a repo
-and installs them into `~/.local/bin` without losing the previous version.
+A safeutils executable, `ii`, that builds the Zig, Rust, and other CLIs in a
+repo and installs them into `~/.local/bin` without losing the previous version.
 
 - One repo can define many CLI targets. Each target has its own version,
   description, and date.
-- Each target has `dev` and `release` variants that change its build flags.
-- A release writes its metadata (version, desc, date) to a checked-in file
-  and commits it **before** building. The commit id baked into the binary is
-  the commit that set its version.
-- Installs are symlinks into a version store, so `--undo` just repoints the
-  symlink.
+- Each target has `dev`, `release`, and `test` commands.
+- A release writes its metadata (version, desc, date) to a checked-in file,
+  commits and tags it, then builds. The commit id baked into the binary is the
+  commit that set its version.
+- Installs only ever come from a release (built from its tag) or are dev
+  builds installed as `<name>-dev`. Never from whatever happens to be checked
+  out.
+- Installed files are plain copies. ii keeps every installed build (the last
+  5 per name) with its sha256, so it knows which files it put there and
+  `--undo` can go back. A file ii did not install is never replaced without
+  `--trash` or `--backup`.
+
+`ii` and `zig build` are separate tools: build.zig never reads ii's files, it
+only takes the `-Dii-*` options ii passes.
 
 Scope: CLIs only. Apps (.app bundles, .desktop files, icons) come later.
 
 ## CLI
 
 ```
-ii                          List targets in this repo, with each one's current release.
-ii <target>                 Dev build. Does not install.
-ii <target>.. --release     Prompt for version and desc, commit, build release, install.
-                            Several targets are released one after another, one commit each.
-ii <target> --install       Build release at HEAD from the recorded metadata and install
-                            (no prompt, no commit). Used for a fresh machine or a reinstall.
-ii <target> --undo          Point the target back at the previous installed version.
-ii <target> --history       List this target's installed versions, newest first.
+ii                          List targets: last release and what is installed.
+ii <target>..               Dev build each target. Does not install.
+ii <target>.. --dev         Dev build and install each as <name>-dev.
+ii <target>.. --release     Prompt for version and desc, check build and test,
+                            commit, tag, build, install. One commit per target.
+ii <target> -r --patch --desc "x"
+                            No prompts: --major, --minor, --patch, or
+                            --set-version 1.2.3, and --desc. One target only.
+ii <target>.. --install     Install the release recorded in ii.re.zon, built
+                            from its tag in a temporary worktree (or reused from
+                            the store).
+ii <target>.. --undo        Put back the previously installed version.
+ii <target>.. --history     List the installed versions, newest first.
 ii --list                   List everything ii has installed, from every repo.
 
-Dev installs: (add --dev to --install, --undo, or --history)
-ii <target> --install --dev Build dev and install as <bin>-dev, next to the release <bin>.
-
-Other flags:
-  --bin-dir     Override install dir.  env: SAFEUTILS_II_BIN_DIR  (default ~/.local/bin)
-  --store-dir   Override store dir (builds and installed.zon).  env: SAFEUTILS_II_STORE_DIR
-  --force       Install over a <bin> that another repo's target owns.
-  -s --silent   Only print errors.
-  -v --version  Print version.
-  -h --help     Display help.
+  --no-check    With --release: skip the check build and tests.
+  --force       Install over a <name> that another repo's target installed.
+  -t --trash    Trash a file at <name> that ii did not install.
+  -b --backup   Move it to <name>.backup~ instead.
+  --bin-dir     env: SAFEUTILS_II_BIN_DIR  (default ~/.local/bin)
+  --store-dir   env: SAFEUTILS_II_STORE_DIR (default $XDG_DATA_HOME/ii)
+  -s --silent, -v --version, -h --help
 ```
 
 Actions are flags, not subcommands, so any target name works (including
@@ -47,261 +57,225 @@ Actions are flags, not subcommands, so any target name works (including
 
 ## Files in the repo
 
-There are two files, so ii never rewrites anything you wrote by hand
-(`std.zon` serialization drops comments).
+Two files, so ii never rewrites anything written by hand (`std.zon`
+serialization drops comments). Both start with `.spec`, the file format
+version: ii refuses a file with another spec, and a future format change
+migrates the old one in `parseFile`.
 
 ### `ii.zon` (written by hand, never touched by ii)
 
 ```zon
 .{
+    .spec = 1,
     .targets = .{
-        .trash = .{
+        .{
+            .name = "trash",   // target name and installed bin name
             .lang = .zig,
-            .variants = .{
-                .dev = .{ .args = .{ "install-trash", "-Doptimize=Debug" } },
-                .release = .{ .args = .{ "install-trash", "-Doptimize=ReleaseSafe" } },
-            },
-            // optional: .bin = "trash", .out = "zig-out/bin/trash", .test_args = .{ "test" }
+            .dev = .{"install-trash"},
+            .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
+            .@"test" = .{"test-trash"},   // .{} for none
         },
-        .rg2 = .{
+        .{
+            .name = "rg2",
             .lang = .rust,
-            .variants = .{
-                .dev = .{ .args = .{ "--bin", "rg2" } },
-                .release = .{ .args = .{ "--release", "--bin", "rg2" } },
-            },
+            .dev = .{ "build", "--bin", "rg2" },
+            .release = .{ "build", "--release", "--bin", "rg2" },
+            .@"test" = .{"test"},
         },
     },
 }
 ```
 
-| lang    | command run              | default `out`                  |
-|---------|--------------------------|--------------------------------|
-| `.zig`  | `zig build <args>`       | `zig-out/bin/<bin>`            |
-| `.rust` | `cargo build <args>`     | `target/{debug,release}/<bin>` |
-| `.cmd`  | `<args>` (argv as given) | must set `.out`                |
+Every field is required except `.out`. `.@"test"` is spelled that way because
+`test` is a Zig keyword.
 
-`.bin` defaults to the target name. `.cmd` covers anything unusual and lets
-the integration tests run without a Zig or Rust toolchain.
+| lang    | command run                                        | binary installed                 |
+|---------|----------------------------------------------------|----------------------------------|
+| `.zig`  | `zig build <args> -p <store>/out/<name>-<variant> -Dii-*` | `<prefix>/bin/<name>`     |
+| `.rust` | `cargo <args> --message-format=json-render-diagnostics` | the executable cargo reports |
+| `.cmd`  | `<args>` (argv as given)                           | `.out` (required, cmd only)      |
 
-A variant can be left out for `.zig` and `.rust`, which use these args:
+- Zig builds get their own prefix, so `zig-out` is left alone and ii knows
+  exactly where the binary is. `.out` and `-p`/`--prefix` are refused.
+- Cargo reports where it put each executable. ii takes the only one, or the
+  one named `<name>`, or asks for `--bin`. `target/` is left alone (it holds
+  cargo's incremental cache), and `--manifest-path` and workspaces just work.
+- `.rust` and `.cmd` need non-empty `.dev` and `.release`.
+- Target names are plain (letters, digits, `.`, `_`, `-`) and unique.
 
-| lang    | dev            | release                    |
-|---------|----------------|----------------------------|
-| `.zig`  | (none)         | `-Doptimize=ReleaseSafe`   |
-| `.rust` | `--bin <bin>`  | `--release --bin <bin>`    |
+`ii.zon` is found by walking up from the cwd, stopping at the git repo root,
+so an unrelated parent's `ii.zon` is never used. Builds run from the `ii.zon`
+dir.
 
-`.cmd` needs both variants and `.out`. For Rust, the default `.out` follows
-`--release`, `--profile`, `--target`, `--target-dir`, and `CARGO_TARGET_DIR`.
-For Zig, it follows `-p` / `--prefix`.
-
-`ii.zon` is found by walking up from the cwd, stopping at the git repo root
-(the first dir with `.git`), so an unrelated parent's `ii.zon` is never
-used. Builds run from the `ii.zon` dir.
-
-### `ii-release.zon` (written only by ii)
+### `ii.re.zon` (written only by ii)
 
 ```zon
 .{
-    .trash = .{ .version = "0.4.1", .desc = "macOS trash parity and --prune", .date = "26.12.02 09:34" },
+    .spec = 1,
+    .releases = .{
+        .{ .name = "trash", .version = "0.4.1", .desc = "macOS trash parity", .date = "26.12.02 09:34" },
+    },
 }
 ```
 
-The date uses the existing safeutils format (`yy.mm.dd HH:MM`). It is set
-when the release is made, not when it is built, so rebuilding the same
-commit gives the same stamp.
+The date is set when the release is made, not when it is built, so
+rebuilding the release gives the same stamp. Duplicate names are refused.
 
-### Version lives only in `ii-release.zon`
+### Version lives only in `ii.re.zon`
 
-ii never edits `build.zig.zon` or `Cargo.toml`. Their version fields are
-ignored (Zig still requires one in `build.zig.zon`, so leave it at whatever
-it is). Builds get the real version from `II_VERSION`. The release commit
-always touches exactly one file.
+ii never edits `build.zig.zon` or `Cargo.toml`. Builds get the version from ii.
 
-## Passing metadata to the build
+## Passing the stamp to the build
 
-ii passes the metadata as environment variables, which works the same for
-every language:
+| value   | dev build / dev install            | release / install       |
+|---------|------------------------------------|-------------------------|
+| target  | the target's name                  | the target's name       |
+| version | from `ii.re.zon`, or `0.0.0`       | from `ii.re.zon`        |
+| desc    | `dev`                              | from `ii.re.zon`        |
+| date    | now                                | from `ii.re.zon`        |
+| commit  | `git rev-parse HEAD`               | the release commit      |
+| dirty   | uncommitted changes                | always false            |
 
-| var          | dev build / dev install                | release / install          |
-|--------------|----------------------------------------|----------------------------|
-| `II_VERSION` | value from `ii-release.zon`, or `0.0.0` | value from `ii-release.zon` |
-| `II_DESC`    | `dev`                                  | value from `ii-release.zon` |
-| `II_DATE`    | now                                    | value from `ii-release.zon` |
-| `II_COMMIT`  | `git rev-parse HEAD`                   | `git rev-parse HEAD`       |
-| `II_DIRTY`   | `1` / `0`                              | always `0` (enforced)      |
-| `II_VARIANT` | `dev`                                  | `release`                  |
-
-- **Zig:** `build.zig` reads the vars and falls back to its own git and date
-  lookup when they're unset, so plain `zig build` still works.
-- **Rust:** `option_env!("II_VERSION")` with fallbacks. Add a `build.rs` with
-  `cargo:rerun-if-env-changed=II_*` lines so cargo rebuilds when the stamp
-  changes.
+- **Zig:** as `-Dii-target -Dii-version -Dii-desc -Dii-date -Dii-commit
+  -Dii-dirty`, to builds and tests. `-D` options are part of zig's configure
+  cache key, so build.zig reads nothing else (no git, clock, env, or files)
+  and a plain `zig build` stays cached and stamps `0.0.0 dev (dev) 'dev'`.
+  build.zig must declare the six options (zig refuses unknown ones), stamp
+  version, desc, and date only into the exe named by `ii-target`, and have a
+  build step and a test step per target. `ii --help` has the full checklist
+  and a snippet; safeutils does it in `src/build/BuildConfig.zig`.
+- **Rust and cmd:** as env vars `II_TARGET II_VERSION II_DESC II_DATE
+  II_COMMIT II_DIRTY II_VARIANT`. Rust reads them with `option_env!`, and
+  cargo rebuilds when they change. Print `II_VERSION`, not
+  `CARGO_PKG_VERSION`.
 
 ## Release flow (`ii <target>.. --release`)
 
-1. **Preflight:** in a git repo with a commit, every target exists in
-   `ii.zon` and is listed once, the working tree is fully clean (no
-   uncommitted or untracked files), and `ii-release.zon` is not ignored by
-   git. The install checks (another repo's install of the same bin, a
-   different bin dir) also run here, so a release never gets committed only
-   to fail at install. Refuse otherwise.
-2. **Prompt:** for each target, show the previous version and desc. Ask for a
-   version (default: bump patch, or `0.1.0` for a first release; re-ask for
-   anything that isn't `MAJOR.MINOR.PATCH` or isn't greater) and a one-line
-   desc (required, re-asked when empty). Prompts go to stderr and answers
-   come from stdin, so answers can be piped in. All prompts happen up front,
-   then any existing `<target>-v<version>` tag stops everything before a
-   build runs.
-3. Then for each target, in the order given:
-   1. **Check build:** build the release variant with `II_COMMIT=pending`
-      (shown as `release check`), then run `.test_args` if set:
-      `zig build <args>`, `cargo <args>`, or `<args>` for `.cmd`. Then make
-      sure the build and tests didn't change tracked files. A failure here
-      stops with nothing changed for this target.
-   2. **Commit:** write the target's entry to `ii-release.zon`, commit only
-      that file as `<target> <version>: <desc>`, and make an annotated tag
-      `<target>-v<version>` with the same message. Commit and tag signing
-      follow your git config.
-   3. **Real build:** build again with the real `II_COMMIT` and copy it into
-      the store.
-      - If any step from the commit on fails: delete the tag,
-        `git reset --soft HEAD~1`, unstage `ii-release.zon`, and restore it
-        from memory (or delete it if it didn't exist). Git and the file end up
-        exactly as they were before this target's commit.
-   4. **Install:** link it into the bin dir (see below). If only this fails,
-      the release stands and the error says to run `ii <target> --install`.
-4. **Partial failure:** if a target fails, stop. Targets before it stay
-   released and installed. The failed one is rolled back. Targets after it
-   are not started and are listed as skipped.
+1. **Preflight:** a git repo with a commit, a fully clean working tree,
+   `ii.re.zon` not ignored, every target listed once, and the install checks
+   (owner, bin dir, a file ii did not install) pass, so a release never gets
+   committed only to fail at install. A detached HEAD is a warning.
+2. **Prompt:** for each target, show the last release, ask for a version
+   (default: bump patch, or `0.1.0` for a first release) and a one-line desc.
+   The flags skip the prompts: a bump gives `0.1.0` for a first release,
+   `--set-version` must be greater than the last release. Versions are
+   `MAJOR.MINOR.PATCH` without leading zeros. All prompts happen up front,
+   then an existing `<target>-v<version>` tag stops everything.
+3. For each target, in order:
+   1. **Check build** (skipped by `--no-check`): build the release with commit
+      `pending`, run `.@"test"`, and make sure nothing tracked changed. A
+      failure stops with nothing changed.
+   2. **Commit:** write `ii.re.zon`, commit only it as
+      `<target> <version>: <desc>`, and make an annotated tag
+      `<target>-v<version>`.
+   3. **Real build** with the release commit, kept in the store. If anything
+      from the commit on fails: delete the tag, `git reset --soft HEAD~1`,
+      unstage everything, restore `ii.re.zon`. If a git hook changed other
+      files, the rollback says so and lists them.
+   4. **Install.** If only this fails, the release stands and the error says
+      to run `ii <target> --install`.
+4. **Partial failure:** stop. Earlier targets stay released and installed,
+   the failed one is rolled back, later ones are listed as skipped.
+5. Print `git push --follow-tags`. ii never pushes.
 
-Each target gets its own commit, so each binary's commit id points at the
-commit that set its own version. ii never pushes.
+## `--install`
 
-`--install` runs the preflight, real build, and install only, using the
-metadata already in `ii-release.zon`. `II_COMMIT` is HEAD, which is the code
-actually built.
+Builds the release in `ii.re.zon` from its tag, in a temporary `git worktree`
+under the store (removed afterwards), with the `ii.zon` at the tag (or the
+current one if that can't be read). Cargo builds there share the repo's
+`target/`. If the same release (version, commit, repo) is still in the
+install history, its stored build is reinstalled without building. Releases
+made before the `-Dii-*` options existed can't be rebuilt this way.
 
-## Dev installs (`--install --dev`)
+## Store and install layout
 
-- Builds the dev variant and installs it as `<bin>-dev`, so the release
-  `<bin>` is untouched.
-- A dirty working tree is allowed (that's the point of trying a change).
-  `II_DIRTY=1` is stamped in.
-- Store id is `dev-<commit8>[-dirty]-<timestamp>`, since two dirty builds of
-  the same commit can differ. Never reused.
-- Has its own history under `<bin>-dev` in `installed.zon`.
-  `--undo --dev` and `--history --dev` act on it.
-
-## Install layout
-
-Everything is keyed by the **install name** (`key`): the name in the bin dir,
-so `<bin>` or `<bin>-dev`. Keying by target name would collide when two repos
-both have a target called `tool`.
-
-The store lives in data, not cache, because clearing a cache dir would break
-every symlink. `--store-dir` / `SAFEUTILS_II_STORE_DIR` moves all of it.
+Keyed by the install name: `<name>` or `<name>-dev`.
 
 ```
-$XDG_DATA_HOME/safeutils/ii/
-  installed.zon                 install history per key
-  <key>/<id>/<key>              the binary (or an adopted original file)
-  <key>/<id>/meta.zon           kind, target, repo, variant, version, desc, date, commit, dirty
-~/.local/bin/<key> -> $XDG_DATA_HOME/safeutils/ii/<key>/<id>/<key>
+$XDG_DATA_HOME/ii/
+  installed.zon            .{ .spec = 1, .installed = .{ ... } }
+  builds/<name>/<id>       each installed build, the last 5 per name
+  out/<name>-<variant>/    zig build prefixes
+  worktrees/<tag>/         --install worktrees, removed after use
+~/.local/bin/<name>        a plain copy of a build
 ```
 
-Store ids: `<version>-<commit8>` for release builds, `dev-...` for dev
-builds (above), `adopted-<timestamp>` for files ii found in the bin dir.
+Build ids are `<version>-<sha256[0..12]>` or `dev-<sha256[0..12]>`, so the
+same binary is stored once and two builds never overwrite each other.
 
-- **Copy then link:** copy the artifact into the store, make a temp symlink
-  next to the destination, then `rename` it over `~/.local/bin/<key>`. The
-  swap is atomic, and a fresh file every time avoids "text file busy" on
-  Linux and stale signature caches on macOS.
-- **Same release id already in the store:** skip the build and reuse it.
-  Reinstalling the current id doesn't add a history entry.
-- **A failed build changes nothing:** the bin dir, the store record, and any
-  existing file are only touched after the build succeeds.
-- **Something already at `~/.local/bin/<key>` that ii doesn't own** (a plain
-  file, or a symlink pointing outside `<store>/<key>/`): move it into
-  `<key>/adopted-<timestamp>/` and add it to the history just before the new
-  build. A warning says so.
-- **Name collision across repos:** if `installed.zon` shows the key was
-  installed by a different repo or target, refuse unless `--force`.
-- **Different bin dir:** if the key was installed into another bin dir,
-  refuse. `--undo` it there until it is gone first.
+`installed.zon` keeps, per install name, the bin dir and the history (oldest
+first, the last is current). Each history entry has the id, sha256, variant,
+target, repo, version, desc, date, commit, and dirty flag.
 
-### `installed.zon`
-
-```zon
-.{
-    .trash = .{
-        .target = "trash",
-        .repo = "/Users/slugbyte/Work/code/safeutils",
-        .bin_dir = "/Users/slugbyte/.local/bin",
-        .history = .{ "adopted-1764690000", "0.4.0-3cdc1967", "0.4.1-d16e1a60" }, // last = current
-    },
-    .@"trash-dev" = .{
-        .target = "trash",
-        .repo = "/Users/slugbyte/Work/code/safeutils",
-        .bin_dir = "/Users/slugbyte/.local/bin",
-        .history = .{ "dev-d16e1a60-dirty-1764700000" },
-    },
-}
-```
+- **What is at `<bin dir>/<name>`:** missing; ours (a regular file whose
+  sha256 is in that name's history); or foreign (anything else, including a
+  symlink). Foreign files need `--trash` or `--backup`; directories are never
+  replaced.
+- **Install order:** check, record the new history in `installed.zon`, then
+  trash or back up a foreign file and copy the build in (temp file and
+  rename). If the copy fails, the old record is put back.
+- **Owner:** the current build's target and repo. Another owner needs
+  `--force`. `--undo` hands it back to whoever installed the previous build.
+- **Different bin dir:** refused. Bin and store dirs are resolved to real
+  paths, so `/tmp` and `/private/tmp` match.
+- **Keep 5:** installs drop older history entries and delete their builds;
+  `--undo` deletes the build it steps back from.
 
 ### Undo
 
-- `--undo` removes the last history entry and repoints the symlink to the
-  new last entry. If history becomes empty, remove the symlink.
-- If the new last entry is `adopted-*`, its file is moved back in place of
-  the symlink and ii stops tracking it (the entry is dropped, and the key is
-  removed from `installed.zon` if nothing older is left).
-- If `~/.local/bin/<key>` is no longer an ii symlink (someone replaced it),
-  `--undo` refuses and touches nothing.
-- `--undo` and `--history` accept a target name (in a repo) or an install
-  name, so `ii trash --undo` works from any dir.
-- Undone builds stay in the store, so a later `--install` of the same
-  commit reuses them.
-- Same rules as the existing undo logs: a missing or empty history reports
-  "nothing to undo" and exits 0. A corrupt `installed.zon` is an error (don't
-  auto-reset it: it is the only record of what is installed).
+- Removes the last history entry and copies the new last one in. With
+  nothing older, removes the file.
+- A file changed outside ii needs `--trash` or `--backup`.
+- Takes install names, so `ii trash --undo` works from any dir, even one with
+  a broken `ii.zon`.
+- A missing history reports "nothing to undo" and exits 0. A corrupt
+  `installed.zon` is an error and is never reset: it is the only record.
 
 ## Implementation notes
 
-- Lives at `src/exec/ii.zig`, with the store in `src/exec/ii/Store.zig`, and reuses `FlagParser`, `Reporter`, `env`,
-  `exec`, and `WorkDir`.
-- Integration tests in `test/ii_cli_test.zig` use a temp git repo,
-  `.cmd` targets (e.g. a shell script that writes the `II_*` env to a file),
-  and `--bin-dir` / `--store-dir` pointed at temp dirs.
+- `src/exec/ii.zig`, the store in `src/exec/ii/Store.zig`, the zig stamp in
+  `src/build/BuildConfig.zig`. Reuses `FlagParser`, `Reporter`, `exec`, and
+  `WorkDir` (trash).
+- Integration tests in `test/ii_cli_test.zig` use temp git repos, `.cmd`
+  targets (a shell script that writes the `II_*` env to a file), fake `zig`
+  and `cargo` scripts, and a bin dir, store, and trash dir inside the temp dir.
 
 ## Phases
 
-1. **Done (2026-12-02).** `ii.zon` parsing, `ii` (list targets), `ii <target>..`
-   dev build for `.zig`, `.rust`, `.cmd`.
-2. **Done (2026-12-02).** Store, symlink install, `installed.zon`, adopt
-   existing files, `--install`, `--install --dev`, `--undo`, `--history`,
-   `--list`. Until phase 3, `--install` needs an `ii-release.zon` entry
-   written by hand (no longer needed after phase 3).
-3. **Done (2026-12-02).** `--release`: prompts, check build and tests, commit
-   and tag, real build, rollback on failure, several targets one commit each.
-4. **Done (2026-12-02).** Dogfood: safeutils has an `ii.zon` with all five
-   executables. Each target builds only its own exe (`install-<name>`) and
-   runs only its own tests (`test-<name>`, a new per-exe build step), and
-   releases use `-Doptimize=ReleaseSafe`. `BuildConfig.zig` reads `II_*` when
-   set and keeps its git and clock fallback. `-Ddesc` is gone, so a plain
-   release-mode `zig build` no longer panics. Without `II_VERSION`, each exe
-   gets its own version from `ii-release.zon` (or `0.0.0`), so plain builds
-   show e.g. `0.4.1 d16e1a60 (...) 'dev'`. `build.zig.zon`'s version stays
-   `0.0.0` and is ignored. Verified by releasing `trash` and `ii` from a
-   scratch copy of the repo, then releasing and undoing `ii` with the
-   installed `ii` itself.
-5. Later: fish completions per version, `--keep N` / gc for the store,
-   `--doctor` (is `~/.local/bin` on PATH, do symlinks resolve), `mise exec`
-   when the repo has `mise.toml`, apps.
+1. **Done (2026-12-02).** `ii.zon` parsing, listing, dev builds.
+2. **Done (2026-12-02).** Store, install, undo, history, list.
+3. **Done (2026-12-02).** `--release` with check build, tests, commit, tag,
+   rollback.
+4. **Done (2026-12-02).** Dogfood in safeutils.
+5. **Done (2026-12-03).** Redesign after review:
+   - `ii.zon` and `ii.re.zon` (renamed from `ii-release.zon`) are lists of
+     fixed-shape entries with required fields and a `.spec` version;
+     `zon_map.zig` is gone. No per-language default args, `.bin` merged into
+     `.name`, `.out` cmd only.
+   - Installs are hashed copies, not symlinks; no adopting foreign files;
+     `--trash`/`--backup`; store moved to `$XDG_DATA_HOME/ii`; keep 5 builds.
+   - `--install` builds from the tag in a worktree; `--dev` installs.
+   - `--major/--minor/--patch/--set-version/--desc`, `--no-check`, push hint,
+     detached HEAD warning, installed column in `ii`.
+   - Zig stamp via `-Dii-*` options (no cache poisoning), zig builds in their
+     own prefix; rust binary found from cargo's JSON output.
+6. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
+   `mise exec` when the repo has `mise.toml`, apps.
 
-## Decisions (2026-12-02)
+## Decisions
 
+2026-12-02:
 - Named `ii` (was `bbb`).
-- Dev builds can be installed, as `<bin>-dev` with their own undo history.
-- `build.zig.zon` and `Cargo.toml` are never edited. Version lives only in
-  `ii-release.zon` and reaches builds as `II_VERSION`.
+- Dev builds can be installed, as `<name>-dev` with their own undo history.
+- `build.zig.zon` and `Cargo.toml` are never edited.
 - Releasing several targets makes one commit and tag per target.
+
+2026-12-03:
+- Two files kept apart: ii writes `ii.re.zon`, people write `ii.zon`.
+- `-r`/`--release` stays a flag, no subcommands.
+- ii and build.zig stay independent: build.zig doesn't read ii's files, and
+  ii doesn't generate build.zig's exe list.
+- Tests run with whatever args `.@"test"` gives (no forced ReleaseSafe).
+- The check build stays, `--no-check` skips it.
+- Dates keep the `yy.mm.dd HH:MM` format.
+- No redo or `--use <id>` for now.

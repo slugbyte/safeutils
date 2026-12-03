@@ -24,7 +24,7 @@ pub fn trashinfoPathFor(allocator: Allocator, cwd: WorkDir, trash_path: []const 
     const info_path = try util.trashinfo.filepathAt(allocator, trash_paths.info_dir, std.fs.path.basename(trash_path));
     // not every trashed item gets a .trashinfo (macOS: items on other volumes)
     if (try cwd.statNoFollow(info_path) == null) return "";
-    return try cwd.realpathZ(allocator, info_path);
+    return try cwd.absolutePathZ(allocator, info_path);
 }
 
 /// Check that every non-empty clobber path still exists on the filesystem.
