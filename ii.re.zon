@@ -1,11 +1,20 @@
-.{ .spec = 1, .releases = .{ .{
-    .name = "trash",
-    .version = "0.1.0",
-    .desc = "first release",
-    .date = "26.12.03 12:38",
-}, .{
-    .name = "copy",
-    .version = "0.1.0",
-    .desc = "first release",
-    .date = "26.12.03 12:38",
-} } }
+.{ .spec = 1, .releases = .{
+    .{
+        .name = "trash",
+        .version = "0.1.0",
+        .desc = "first release",
+        .date = "26.12.03 12:38",
+    },
+    .{
+        .name = "copy",
+        .version = "0.1.0",
+        .desc = "first release",
+        .date = "26.12.03 12:38",
+    },
+    .{
+        .name = "move",
+        .version = "0.1.0",
+        .desc = "first release",
+        .date = "26.12.03 12:38",
+    },
+} }
