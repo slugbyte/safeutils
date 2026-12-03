@@ -1,0 +1,7 @@
+.{
+    .trash = .{
+        .version = "0.1.0",
+        .desc = "testing ii install",
+        .date = "26.12.02 21:50",
+    },
+}
