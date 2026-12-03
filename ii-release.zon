@@ -4,4 +4,9 @@
         .desc = "testing ii install",
         .date = "26.12.02 21:50",
     },
+    .ii = .{
+        .version = "0.1.0",
+        .desc = "first release!",
+        .date = "26.12.02 21:52",
+    },
 }
