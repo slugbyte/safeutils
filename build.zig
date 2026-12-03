@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
         .optimize = config.optimize,
     });
 
-    const exe_names = [_][]const u8{ "copy", "move", "trash", "repo-open" };
+    const exe_names = [_][]const u8{ "copy", "move", "trash", "repo-open", "ii" };
     var executables: [exe_names.len]*std.Build.Step.Compile = undefined;
 
     for (exe_names, 0..) |exe_name, i| {
@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = config.optimize,
                 .imports = &.{
                     .{ .name = "util", .module = util_mod },
-                    .{ .name = "build_option", .module = config.createBuildOptionModule() },
+                    .{ .name = "build_option", .module = config.createBuildOptionModule(exe_name) },
                 },
             }),
         });
@@ -57,6 +57,9 @@ pub fn build(b: *std.Build) void {
         integration_test.root_module.addOptions("test_config", test_options);
         const run_test = b.addRunArtifact(integration_test);
         test_step.dependOn(&run_test.step);
+
+        const exe_test_step = b.step(b.fmt("test-{s}", .{exe_name}), b.fmt("Run {s} integration tests", .{exe_name}));
+        exe_test_step.dependOn(&run_test.step);
     }
 
     b.getInstallStep().dependOn(build_pkg.readme.addUpdateStep(b));

@@ -6,8 +6,9 @@ pub fn addUpdateStep(b: *std.Build) *std.Build.Step {
     const trash_help_msg = @import("../exec/trash.zig").help_msg;
     const copy_help_msg = @import("../exec/copy.zig").help_msg;
     const repo_open_help_msg = @import("../exec/repo-open.zig").help_msg;
+    const ii_help_msg = @import("../exec/ii.zig").help_msg;
 
-    const content = b.fmt(README_CONTENT, .{ trash_help_msg, copy_help_msg, move_help_msg, repo_open_help_msg });
+    const content = b.fmt(README_CONTENT, .{ trash_help_msg, copy_help_msg, move_help_msg, repo_open_help_msg, ii_help_msg });
     const generated = b.addWriteFiles().add("README.md", content);
 
     const update = b.addUpdateSourceFiles();
@@ -49,6 +50,12 @@ const README_CONTENT =
     \\```
     \\
     \\## repo-open
+    \\```
+    \\{s}
+    \\```
+    \\
+    \\## ii (build and install local CLIs)
+    \\Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
     \\```
     \\{s}
     \\```

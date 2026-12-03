@@ -18,7 +18,7 @@ pub fn xdgCacheHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
 }
 
 /// Returns $XDG_DATA_HOME if set, otherwise falls back to $HOME/.local/share.
-fn xdgDataHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
+pub fn xdgDataHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
     if (util.env.getOptional(environ, "XDG_DATA_HOME")) |xdg_path| {
         return allocator.dupe(u8, xdg_path);
     }

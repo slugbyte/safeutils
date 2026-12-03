@@ -129,3 +129,80 @@ Usage: repo-open (--flags)
   -v --version             print this version
   -h --help                print this help
 ```
+
+## ii (build and install local CLIs)
+Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
+```
+Usage: ii (target..) (--flags)
+  Build and install the Zig and Rust CLIs listed in ii.zon.
+  ii.zon is found in the current dir or the closest parent dir,
+  stopping at the git repo root.
+
+  ii                        List targets and their current release.
+  ii target..               Dev build each target, in order. Does not install.
+
+  Release:
+    ii target.. --release   Ask for each target's new version and desc, then for
+                            each target: build with II_COMMIT=pending and run
+                            .test_args, commit ii-release.zon as
+                            "<target> <version>: <desc>", tag <target>-v<version>,
+                            build again with the real commit, and install.
+                            If that build fails, the commit and tag are removed.
+                            Needs a clean working tree. Never pushes.
+
+  Install:
+    ii target.. --install   Build the release recorded in ii-release.zon at HEAD
+                            and install it. Needs a clean working tree.
+    ii target.. -i --dev    Dev build and install as <bin>-dev, next to <bin>.
+
+    Each build is kept in the store and <bin dir>/<bin> is a symlink to it.
+    A file already at <bin dir>/<bin> that ii did not install is moved into
+    the store, and --undo puts it back.
+
+  Undo and History: (target can also be an installed bin name, from any dir)
+    ii target.. --undo      Point <bin> back at the previous installed version.
+    ii target.. --history   List the installed versions, newest first.
+    ii --list               List everything ii has installed.
+
+  Builds run from the ii.zon dir with these env vars set, to stamp the binary:
+    II_VERSION II_DESC II_DATE II_COMMIT II_DIRTY II_VARIANT
+
+  ii.zon:
+    .{
+        .targets = .{
+            .trash = .{
+                .lang = .zig,  // .zig (zig build) .rust (cargo build) .cmd (args as argv)
+                .variants = .{
+                    .dev = .{ .args = .{ "install-trash" } },
+                    .release = .{ .args = .{ "install-trash", "-Doptimize=ReleaseSafe" } },
+                },
+                // optional: .bin = "trash", .out = "zig-out/bin/trash",
+                //   .test_args = .{ "test" }  (zig build test, cargo test, or argv for .cmd)
+            },
+        },
+    }
+  Default variant args:
+    zig   dev: (none)          release: -Doptimize=ReleaseSafe
+    rust  dev: --bin <bin>     release: --release --bin <bin>
+    cmd   dev and release must be set
+  Default .out:
+    zig   zig-out/bin/<bin>
+    rust  target/<debug|release>/<bin>
+    cmd   must be set
+
+  Flags:
+  -r --release        Make a new release of each target and install it.
+  -i --install        Install the release build of each target.
+  -d --dev            With --install, --undo, --history: use the dev build, <bin>-dev.
+  -u --undo           Undo the last install of each target.
+  --history           List the installed versions of each target.
+  -l --list           List everything ii has installed.
+  --force             With --install or --release: install over a <bin> that
+                      another repo's target installed.
+  --bin-dir dir       Install dir. env: SAFEUTILS_II_BIN_DIR (default: ~/.local/bin)
+  --store-dir dir     Version store and install history.
+                      env: SAFEUTILS_II_STORE_DIR (default: $XDG_DATA_HOME/safeutils/ii)
+  -s --silent         Only print errors and build tool output.
+  -v --version        Print version.
+  -h --help           Display this help.
+```

@@ -1,0 +1,46 @@
+// targets for `ii`, see `ii --help`
+// each builds only its own exe (install-<name>) and runs only its own tests (test-<name>)
+.{
+    .targets = .{
+        .trash = .{
+            .lang = .zig,
+            .variants = .{
+                .dev = .{ .args = .{"install-trash"} },
+                .release = .{ .args = .{ "install-trash", "-Doptimize=ReleaseSafe" } },
+            },
+            .test_args = .{"test-trash"},
+        },
+        .copy = .{
+            .lang = .zig,
+            .variants = .{
+                .dev = .{ .args = .{"install-copy"} },
+                .release = .{ .args = .{ "install-copy", "-Doptimize=ReleaseSafe" } },
+            },
+            .test_args = .{"test-copy"},
+        },
+        .move = .{
+            .lang = .zig,
+            .variants = .{
+                .dev = .{ .args = .{"install-move"} },
+                .release = .{ .args = .{ "install-move", "-Doptimize=ReleaseSafe" } },
+            },
+            .test_args = .{"test-move"},
+        },
+        .@"repo-open" = .{
+            .lang = .zig,
+            .variants = .{
+                .dev = .{ .args = .{"install-repo-open"} },
+                .release = .{ .args = .{ "install-repo-open", "-Doptimize=ReleaseSafe" } },
+            },
+            .test_args = .{"test-repo-open"},
+        },
+        .ii = .{
+            .lang = .zig,
+            .variants = .{
+                .dev = .{ .args = .{"install-ii"} },
+                .release = .{ .args = .{ "install-ii", "-Doptimize=ReleaseSafe" } },
+            },
+            .test_args = .{"test-ii"},
+        },
+    },
+}

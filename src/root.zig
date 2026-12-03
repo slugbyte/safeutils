@@ -8,6 +8,7 @@ pub const term = @import("./util/term.zig");
 pub const exec = @import("./util/exec.zig");
 pub const trashinfo = @import("./util/trashinfo.zig");
 pub const trash_paths = @import("./util/trash_paths.zig");
+pub const zon_map = @import("./util/zon_map.zig");
 
 pub const ArgIterator = @import("./util/ArgIterator.zig");
 pub const FlagIterator = @import("./util/FlagIterator.zig").FlagIterator;
