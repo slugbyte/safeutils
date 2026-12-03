@@ -23,4 +23,10 @@
         .desc = "first release",
         .date = "26.12.03 12:39",
     },
+    .{
+        .name = "ii",
+        .version = "0.1.0",
+        .desc = "first release",
+        .date = "26.12.03 12:39",
+    },
 } }
