@@ -15,10 +15,11 @@ const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
 pub const config_file_name = "ii.zon";
 pub const release_file_name = "ii.re.zon";
+pub const changelog_file_name = "CHANGELOG.md";
 
 pub const help_msg =
     \\Usage: ii (target..) (--flags)
-    \\  Build and install the Zig, Rust, and other CLIs listed in ii.zon.
+    \\  ii (install it): build and install the Zig, Rust, and other CLIs listed in ii.zon.
     \\  ii.zon is found in the current dir or the closest parent dir,
     \\  stopping at the git repo root.
     \\
@@ -31,24 +32,38 @@ pub const help_msg =
     \\  ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
     \\
     \\  Release: (needs a clean working tree, never pushes)
-    \\    ii target.. --release --desc "text" [--major | --minor | --patch | --set-version x.y.z]
-    \\      --desc is required. The version comes from each target's last release in
-    \\      ii.re.zon: --patch (the default when no version flag is given), --minor,
-    \\      or --major bump it; --set-version sets it and must be greater. The first
-    \\      release is always 0.1.0, except with --set-version. With several targets,
-    \\      each gets the same desc and bump.
+    \\    ii target.. --release --desc "text" --changelog "text"
+    \\                [--major | --minor | --patch | --set-version x.y.z]
+    \\      --desc and --changelog are required. The version comes from each target's
+    \\      last release in ii.re.zon: --patch (the default when no version flag is
+    \\      given), --minor, or --major bump it; --set-version sets it and must be
+    \\      greater. The first release is always 0.1.0, except with --set-version.
+    \\      With several targets, each gets the same desc, changelog, and bump.
     \\      For each target, in order:
     \\        1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
-    \\        2. write ii.re.zon, commit it as "<target> <version>: <desc>",
-    \\           tag <target>-v<version>
+    \\        2. write ii.re.zon, add an entry to CHANGELOG.md, commit both as
+    \\           "<target> <version>: <desc>" with the changelog as the message body,
+    \\           tag <target>-v<version> with the same message
     \\        3. build again with the real commit and install that build
     \\      If step 3 fails, the commit and tag are removed. A failed target stops
     \\      the run: targets already released stay released, the rest are skipped.
     \\    Examples:
-    \\      ii trash --release --desc "fix symlink handling"           1.2.3 > 1.2.4
-    \\      ii trash -r --minor --desc "add --backup"                   1.2.3 > 1.3.0
-    \\      ii trash -r --set-version 2.0.0 --desc "new flag names"     1.2.3 > 2.0.0
-    \\      git push --follow-tags                                      publish it
+    \\      ii trash -r --desc "fix symlink handling" --changelog "..."        1.2.3 > 1.2.4
+    \\      ii trash -r --minor --desc "add --backup" --changelog "..."         1.2.3 > 1.3.0
+    \\      ii trash -r --set-version 2.0.0 --desc "x" --changelog "..."        1.2.3 > 2.0.0
+    \\      git push --follow-tags                                              publish it
+    \\
+    \\  CHANGELOG.md: (next to ii.zon, one per repo, newest first)
+    \\    # Changelog
+    \\
+    \\    ## trash 1.2.4 -- 26.12.04 10:12
+    \\
+    \\    fix symlink handling
+    \\
+    \\    <the --changelog text>
+    \\  ii creates the file if it is missing and inserts each new entry above the
+    \\  first line starting with "## ". Everything else is left as it is, so the
+    \\  file can be edited by hand.
     \\
     \\  Install:
     \\    ii target.. --install   Install the release recorded in ii.re.zon, built from
@@ -144,6 +159,12 @@ pub const help_msg =
     \\  --set-version x.y.z With --release: release exactly this version, no leading zeros.
     \\  --desc text         With --release (required): the one-line release desc.
     \\                      Can't be empty or start with '-'.
+    \\  --changelog text    With --release (required): a longer overview of what changed,
+    \\                      for CHANGELOG.md and the commit and tag message body.
+    \\                      Markdown, may be several lines. Can't be empty, start
+    \\                      with '-', or have "# " or "## " heading lines outside
+    \\                      ``` fences (those levels are the file title and entry
+    \\                      headings, use "###" and deeper).
     \\  --no-check          With --release: skip the check build and .@"test", commit
     \\                      and tag right away. The commit and tag are still removed
     \\                      if the build fails.
@@ -218,6 +239,7 @@ const Project = struct {
     root: []const u8,
     config_path: []const u8,
     release_path: []const u8,
+    changelog_path: []const u8,
     targets: []const Target,
     /// every entry of ii.re.zon, including ones for removed targets
     releases: []const Release,
@@ -399,14 +421,17 @@ fn validateFlags(ctx: *Context) !void {
     if (bump_count > 1) {
         try ctx.reporter.pushError("--major, --minor, --patch, and --set-version can't be combined", .{});
     }
-    if (bump_count > 0 or ctx.flag_desc != null) {
+    if (bump_count > 0 or ctx.flag_desc != null or ctx.flag_changelog != null) {
         if (!ctx.flag_release) {
-            try ctx.reporter.pushError("--major, --minor, --patch, --set-version, and --desc go with --release", .{});
+            try ctx.reporter.pushError("--major, --minor, --patch, --set-version, --desc, and --changelog go with --release", .{});
         }
     }
-    // ii never prompts, so a release has to get its desc from the command line.
+    // ii never prompts, so a release has to get its desc and changelog from the command line.
     if (ctx.flag_release and ctx.flag_desc == null) {
         try ctx.reporter.pushError("--release needs --desc", .{});
+    }
+    if (ctx.flag_release and ctx.flag_changelog == null) {
+        try ctx.reporter.pushError("--release needs --changelog", .{});
     }
     if (ctx.flag_set_version) |text| {
         if (parseVersion(text) == null) try ctx.reporter.pushError("--set-version {s}: the version must look like 1.2.3 (no leading zeros)", .{text});
@@ -421,6 +446,16 @@ fn validateFlags(ctx: *Context) !void {
             try ctx.reporter.pushError("--desc value can't start with '-': {s}", .{desc});
         } else if (std.mem.indexOfAny(u8, desc, "\r\n") != null) {
             try ctx.reporter.pushError("--desc must be one line", .{});
+        }
+    }
+    if (ctx.flag_changelog) |changelog| {
+        const body = try normalizeChangelog(ctx.arena, changelog);
+        if (body.len == 0) {
+            try ctx.reporter.pushError("--changelog can't be empty", .{});
+        } else if (changelog[0] == '-') {
+            try ctx.reporter.pushError("--changelog value can't start with '-': {s}", .{changelog});
+        } else if (findChangelogHeading(body)) |line| {
+            try ctx.reporter.pushError("--changelog can't use \"# \" or \"## \" headings, they are CHANGELOG.md's title and entry headings, use \"###\": {s}", .{line});
         }
     }
     if (ctx.flag_list and ctx.positionals.len > 0) {
@@ -600,6 +635,7 @@ fn loadProjectOptional(ctx: *Context) !?Project {
         .root = root,
         .config_path = config_path,
         .release_path = release_path,
+        .changelog_path = try std.fs.path.join(ctx.arena, &.{ root, changelog_file_name }),
         .targets = targets.items,
         .releases = releases,
     };
@@ -739,7 +775,7 @@ fn rustExecutable(ctx: *Context, target: Target, stdout: []const u8) ![]const u8
         if (!std.mem.eql(u8, message.reason, "compiler-artifact")) continue;
         const path = message.executable orelse continue;
         try paths.append(ctx.arena, path);
-        try names.append(ctx.arena, if (message.target) |t| t.name else std.fs.path.basename(path));
+        try names.append(ctx.arena, if (message.target) |message_target| message_target.name else std.fs.path.basename(path));
     }
     if (paths.items.len == 1) return paths.items[0];
     for (names.items, paths.items) |name, path| {
@@ -1352,13 +1388,25 @@ const ReleasePlan = struct {
 /// how far a release commit got, so a rollback undoes exactly that
 const CommitState = enum { written, staged, committed, tagged };
 
+/// The bytes of the files a release commit writes, as they were before it, so a
+/// rollback can put them back. null means the file did not exist.
+const ReleaseFiles = struct {
+    release: ?[]const u8,
+    changelog: ?[]const u8,
+};
+
 fn releaseTargets(ctx: *Context, project: Project, targets: []const *const Target, stamp: Stamp) !void {
     if (std.mem.eql(u8, stamp.commit, "unknown")) {
         try ctx.reporter.pushError("--release needs a git repo with a commit", .{});
     } else if (stamp.dirty) {
         try ctx.reporter.pushError("--release needs a clean working tree, commit or stash your changes", .{});
-    } else if (try runCapture(ctx, &.{ "git", "-C", project.root, "check-ignore", "-q", release_file_name }) != null) {
-        try ctx.reporter.pushError("{s} is ignored by git, but releases commit it", .{release_file_name});
+    } else {
+        // Releases commit both files, so an ignored one would silently be left out.
+        for ([_][]const u8{ release_file_name, changelog_file_name }) |file_name| {
+            if (try runCapture(ctx, &.{ "git", "-C", project.root, "check-ignore", "-q", file_name }) != null) {
+                try ctx.reporter.pushError("{s} is ignored by git, but releases commit it", .{file_name});
+            }
+        }
     }
     for (targets, 0..) |target, i| {
         for (targets[0..i]) |earlier| {
@@ -1431,28 +1479,42 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
         }
     }
 
-    // 2. record the release in ii.re.zon, commit, and tag
-    const original = try readFileZ(ctx, project.release_path);
+    // 2. record the release in ii.re.zon and CHANGELOG.md, commit, and tag
+    const original: ReleaseFiles = .{
+        .release = try readFileZ(ctx, project.release_path),
+        .changelog = try readFileZ(ctx, project.changelog_path),
+    };
     try setRelease(arena, releases, release);
     var content: Io.Writer.Allocating = .init(arena);
     try std.zon.stringify.serialize(ReleaseFile{ .spec = spec_version, .releases = releases.items }, .{}, &content.writer);
     try content.writer.writeByte('\n');
-    Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = project.release_path, .data = content.written() }) catch |err| {
-        try ctx.reporter.pushError("{s}: could not write {s}: {t}", .{ target.name, project.release_path, err });
-        try rollbackRelease(ctx, project, plan, original, .written);
-        return error.Failed;
+    // validateFlags refuses --release without a non-empty --changelog.
+    const body = try normalizeChangelog(arena, ctx.flag_changelog.?);
+    std.debug.assert(body.len > 0);
+    const entry = try renderChangelogEntry(arena, release, body);
+    const changelog = try insertChangelogEntry(arena, original.changelog, entry);
+    const writes = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = project.release_path, .data = content.written() },
+        .{ .path = project.changelog_path, .data = changelog },
     };
+    for (writes) |write| {
+        Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = write.path, .data = write.data }) catch |err| {
+            try ctx.reporter.pushError("{s}: could not write {s}: {t}", .{ target.name, write.path, err });
+            return rollbackRelease(ctx, project, plan, original, .written);
+        };
+    }
 
-    const message = try util.fmt(arena, "{s} {s}: {s}", .{ target.name, release.version, release.desc });
-    gitRun(ctx, project.root, &.{ "add", "--", release_file_name }) catch |err| switch (err) {
+    const message = try util.fmt(arena, "{s} {s}: {s}\n\n{s}", .{ target.name, release.version, release.desc, body });
+    gitRun(ctx, project.root, &.{ "add", "--", release_file_name, changelog_file_name }) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .written),
         else => return err,
     };
-    gitRun(ctx, project.root, &.{ "commit", "-q", "-m", message }) catch |err| switch (err) {
+    // --cleanup=whitespace keeps "#" lines in the changelog body: git tag strips them by default.
+    gitRun(ctx, project.root, &.{ "commit", "-q", "--cleanup=whitespace", "-m", message }) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .staged),
         else => return err,
     };
-    gitRun(ctx, project.root, &.{ "tag", "-a", plan.tag, "-m", message }) catch |err| switch (err) {
+    gitRun(ctx, project.root, &.{ "tag", "-a", "--cleanup=whitespace", plan.tag, "-m", message }) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .committed),
         else => return err,
     };
@@ -1477,7 +1539,7 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
 }
 
 /// undo a release commit as far as it got, always returns error.Failed
-fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original: ?[]const u8, state: CommitState) !void {
+fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original: ReleaseFiles, state: CommitState) !void {
     const name = plan.target.name;
     var ok = true;
     if (@backingInt(state) >= @backingInt(CommitState.tagged)) {
@@ -1500,29 +1562,111 @@ fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original:
             else => return err,
         };
     }
-    const restored = if (original) |bytes|
-        Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = project.release_path, .data = bytes })
-    else
-        Io.Dir.cwd().deleteFile(ctx.io, project.release_path);
-    restored catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => {
-            try ctx.reporter.pushError("{s}: could not restore {s}: {t}", .{ name, project.release_path, err });
-            ok = false;
-        },
+    const restores = [_]struct { path: []const u8, bytes: ?[]const u8 }{
+        .{ .path = project.release_path, .bytes = original.release },
+        .{ .path = project.changelog_path, .bytes = original.changelog },
     };
+    for (restores) |restore| {
+        const restored = if (restore.bytes) |bytes|
+            Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = restore.path, .data = bytes })
+        else
+            Io.Dir.cwd().deleteFile(ctx.io, restore.path);
+        restored catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                try ctx.reporter.pushError("{s}: could not restore {s}: {t}", .{ name, restore.path, err });
+                ok = false;
+            },
+        };
+    }
 
     // a git hook may have changed other files, so only claim a clean rollback
     // when the tree is as clean as it was
     const status = if (ok) try runCapture(ctx, &.{ "git", "-C", project.root, "status", "--porcelain" }) else null;
     if (ok and status != null and status.?.len == 0) {
-        try ctx.reporter.pushWarning("{s}: rolled back, {s} and git are as they were before the release", .{ name, release_file_name });
+        try ctx.reporter.pushWarning("{s}: rolled back, {s}, {s}, and git are as they were before the release", .{ name, release_file_name, changelog_file_name });
     } else if (ok) {
         try ctx.reporter.pushWarning("{s}: rolled back the commit and tag, but files changed during the release (a git hook?), check them:\n{s}", .{ name, status orelse "(git status failed)" });
     } else {
-        try ctx.reporter.pushError("{s}: the rollback did not finish, check `git log`, `git tag`, and {s}", .{ name, release_file_name });
+        try ctx.reporter.pushError("{s}: the rollback did not finish, check `git log`, `git tag`, {s}, and {s}", .{ name, release_file_name, changelog_file_name });
     }
     return error.Failed;
+}
+
+// ---------------------------------------------------------------- changelog
+
+const CHANGELOG_TITLE = "# Changelog\n\n";
+
+/// The --changelog text as it goes into CHANGELOG.md and the commit body: "\r\n"
+/// becomes "\n", each line loses its trailing whitespace, and leading and trailing
+/// blank lines are dropped, so the entry layout does not depend on shell quoting.
+fn normalizeChangelog(allocator: Allocator, text: []const u8) ![]const u8 {
+    var lines: std.ArrayList(u8) = .empty;
+    var iter = std.mem.splitScalar(u8, text, '\n');
+    while (iter.next()) |line| {
+        const trimmed = std.mem.trimEnd(u8, line, " \t\r");
+        // Skip leading blank lines.
+        if (lines.items.len == 0 and trimmed.len == 0) continue;
+        try lines.appendSlice(allocator, trimmed);
+        try lines.append(allocator, '\n');
+    }
+    return std.mem.trimEnd(u8, lines.items, "\n");
+}
+
+/// The first line of `body` that is a "# " or "## " heading outside a ``` fence,
+/// or null. Those levels are CHANGELOG.md's title and entry headings.
+fn findChangelogHeading(body: []const u8) ?[]const u8 {
+    var in_fence = false;
+    var iter = std.mem.splitScalar(u8, body, '\n');
+    while (iter.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        if (isTopHeading(line)) return line;
+    }
+    return null;
+}
+
+/// "# x", "## x", "#", or "##": the heading levels CHANGELOG.md uses for itself.
+fn isTopHeading(line: []const u8) bool {
+    if (std.mem.eql(u8, line, "#") or std.mem.eql(u8, line, "##")) return true;
+    return std.mem.startsWith(u8, line, "# ") or std.mem.startsWith(u8, line, "## ");
+}
+
+fn renderChangelogEntry(allocator: Allocator, release: Release, body: []const u8) ![]const u8 {
+    std.debug.assert(body.len > 0);
+    std.debug.assert(body[body.len - 1] != '\n');
+    return std.fmt.allocPrint(allocator, "## {s} {s} -- {s}\n\n{s}\n\n{s}\n", .{ release.name, release.version, release.date, release.desc, body });
+}
+
+/// CHANGELOG.md with `entry` added: above the first line starting with "## " (the
+/// newest entry), or at the end when there is none. Everything else is kept byte
+/// for byte, because the file may be edited by hand. A missing file (null) gets
+/// a title.
+fn insertChangelogEntry(allocator: Allocator, original: ?[]const u8, entry: []const u8) ![]const u8 {
+    std.debug.assert(std.mem.startsWith(u8, entry, "## "));
+    std.debug.assert(std.mem.endsWith(u8, entry, "\n"));
+    const text = original orelse return std.mem.concat(allocator, u8, &.{ CHANGELOG_TITLE, entry });
+
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        if (std.mem.startsWith(u8, text[line_start..], "## ")) {
+            return std.mem.concat(allocator, u8, &.{ text[0..line_start], entry, "\n", text[line_start..] });
+        }
+        const newline = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse break;
+        line_start = newline + 1;
+    }
+
+    // No entry yet: append, separated from what is there by one blank line.
+    const separator: []const u8 = if (text.len == 0 or std.mem.endsWith(u8, text, "\n\n"))
+        ""
+    else if (std.mem.endsWith(u8, text, "\n"))
+        "\n"
+    else
+        "\n\n";
+    return std.mem.concat(allocator, u8, &.{ text, separator, entry });
 }
 
 fn setRelease(arena: Allocator, releases: *std.ArrayList(Release), release: Release) !void {
@@ -1656,6 +1800,7 @@ const Context = struct {
     flag_minor: bool = false,
     flag_patch: bool = false,
     flag_desc: ?[:0]const u8 = null,
+    flag_changelog: ?[:0]const u8 = null,
     flag_set_version: ?[:0]const u8 = null,
     flag_no_check: bool = false,
     flag_bin_dir: ?[:0]const u8 = null,
@@ -1694,6 +1839,7 @@ const Context = struct {
         @"--minor",
         @"--patch",
         @"--desc",
+        @"--changelog",
         @"--set-version",
         @"--no-check",
         @"--bin-dir",
@@ -1757,6 +1903,10 @@ const Context = struct {
                         self.flag_desc = iter.next();
                         if (self.flag_desc == null) try self.reporter.pushError("--desc value missing", .{});
                     },
+                    .@"--changelog" => {
+                        self.flag_changelog = iter.next();
+                        if (self.flag_changelog == null) try self.reporter.pushError("--changelog value missing", .{});
+                    },
                     .@"--bin-dir" => {
                         self.flag_bin_dir = iter.next();
                         if (self.flag_bin_dir == null) try self.reporter.pushError("--bin-dir value missing", .{});
@@ -1779,3 +1929,72 @@ const Context = struct {
         return .Positional;
     }
 };
+
+const t = std.testing;
+
+const test_release: Release = .{ .name = "tool", .version = "1.2.4", .desc = "fixes", .date = "26.12.04 10:12" };
+const test_entry = "## tool 1.2.4 -- 26.12.04 10:12\n\nfixes\n\nbody\n";
+
+test "TEST: renderChangelogEntry puts heading, desc, and body apart by blank lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const entry = try renderChangelogEntry(arena_state.allocator(), test_release, "body");
+    try t.expectEqualStrings(test_entry, entry);
+}
+
+test "TEST: insertChangelogEntry creates the title when the file is missing" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const result = try insertChangelogEntry(arena_state.allocator(), null, test_entry);
+    try t.expectEqualStrings("# Changelog\n\n" ++ test_entry, result);
+}
+
+test "TEST: insertChangelogEntry puts the entry above the newest one and keeps the rest byte for byte" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const original = "# Changelog\n\nhand written intro\n\n## tool 1.2.3 -- x\n\nold\n\n## tool 1.2.2 -- y\n\nolder  \n";
+    const result = try insertChangelogEntry(arena_state.allocator(), original, test_entry);
+    try t.expectEqualStrings("# Changelog\n\nhand written intro\n\n" ++ test_entry ++ "\n## tool 1.2.3 -- x\n\nold\n\n## tool 1.2.2 -- y\n\nolder  \n", result);
+}
+
+test "TEST: insertChangelogEntry appends after one blank line when there is no entry" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each case ends differently: blank line, one newline, no newline, empty.
+    const cases = [_]struct { original: []const u8, expected: []const u8 }{
+        .{ .original = "# Changelog\n\n", .expected = "# Changelog\n\n" ++ test_entry },
+        .{ .original = "# Changelog\n", .expected = "# Changelog\n\n" ++ test_entry },
+        .{ .original = "# Changelog", .expected = "# Changelog\n\n" ++ test_entry },
+        .{ .original = "", .expected = test_entry },
+    };
+    for (cases) |case| {
+        try t.expectEqualStrings(case.expected, try insertChangelogEntry(arena, case.original, test_entry));
+    }
+}
+
+test "TEST: insertChangelogEntry ignores ## that is not at the start of a line" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const original = "# Changelog\n\nsee the ## section\n";
+    const result = try insertChangelogEntry(arena_state.allocator(), original, test_entry);
+    try t.expectEqualStrings(original ++ "\n" ++ test_entry, result);
+}
+
+test "TEST: normalizeChangelog turns CRLF into LF and trims trailing spaces and outer blank lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const result = try normalizeChangelog(arena_state.allocator(), "\r\n  \n- one  \r\n\n- two\t\n\n\n");
+    try t.expectEqualStrings("- one\n\n- two", result);
+    try t.expectEqualStrings("", try normalizeChangelog(arena_state.allocator(), " \n\t\r\n"));
+}
+
+test "TEST: findChangelogHeading finds # and ## lines outside fences only" {
+    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("### fine\n#### fine\n#tag\ntext ## x"));
+    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("```sh\n# a comment\n## also\n```\nafter"));
+    try t.expectEqualStrings("## nope", findChangelogHeading("ok\n## nope\n").?);
+    try t.expectEqualStrings("# nope", findChangelogHeading("# nope").?);
+    try t.expectEqualStrings("##", findChangelogHeading("a\n##").?);
+    // An unclosed fence hides the rest, like markdown renders it.
+    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("```\n## inside"));
+}

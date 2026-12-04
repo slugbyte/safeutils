@@ -3,14 +3,14 @@
 
 ## Summary
 
-A safeutils executable, `ii`, that builds the Zig, Rust, and other CLIs in a
+A safeutils executable, `ii` ("install it"), that builds the Zig, Rust, and other CLIs in a
 repo and installs them into `~/.local/bin` without losing the previous version.
 
 - One repo can define many CLI targets. Each target has its own version,
   description, and date.
 - Each target has `dev`, `release`, and `test` commands.
 - A release writes its metadata (version, desc, date) to a checked-in file,
-  commits and tags it, then builds. The commit id baked into the binary is the
+  adds an entry to `CHANGELOG.md`, commits and tags both, then builds. The commit id baked into the binary is the
   commit that set its version.
 - Installs only ever come from a release (built from its tag) or are dev
   builds installed as `<name>-dev`. Never from whatever happens to be checked
@@ -31,11 +31,12 @@ Scope: CLIs only. Apps (.app bundles, .desktop files, icons) come later.
 ii                          List targets: last release and what is installed.
 ii <target>..               Dev build each target. Does not install.
 ii <target>.. --dev         Dev build and install each as <name>-dev.
-ii <target>.. --release --desc "x"
+ii <target>.. --release --desc "x" --changelog "longer text"
                             Check build and test, commit, tag, build, install.
-                            One commit per target. --desc is required; the
-                            version is --patch unless --major, --minor, or
-                            --set-version 1.2.3 is given. ii never prompts.
+                            One commit per target. --desc and --changelog are
+                            required; the version is --patch unless --major,
+                            --minor, or --set-version 1.2.3 is given. ii never
+                            prompts.
 ii <target>.. --install     Install the release recorded in ii.re.zon, built
                             from its tag in a temporary worktree (or reused from
                             the store).
@@ -121,6 +122,25 @@ dir.
 The date is set when the release is made, not when it is built, so
 rebuilding the release gives the same stamp. Duplicate names are refused.
 
+### `CHANGELOG.md` (ii inserts, people may edit)
+
+One per repo, next to `ii.zon`, newest entry first. Each release adds:
+
+```md
+## <target> <version> -- <date>
+
+<desc>
+
+<--changelog text>
+```
+
+A missing file is created with a `# Changelog` title. Otherwise the entry is
+inserted above the first line starting with `## ` (or appended when there is
+none), and everything else is kept byte for byte. `--changelog` is normalized
+(CRLF to LF, trailing whitespace and outer blank lines trimmed) and can't
+have `# ` or `## ` lines outside ``` fences. Details in
+`note/ii-changelog-spec.md`.
+
 ### Version lives only in `ii.re.zon`
 
 ii never edits `build.zig.zon` or `Cargo.toml`. Builds get the version from ii.
@@ -152,7 +172,7 @@ ii never edits `build.zig.zon` or `Cargo.toml`. Builds get the version from ii.
 ## Release flow (`ii <target>.. --release`)
 
 1. **Preflight:** a git repo with a commit, a fully clean working tree,
-   `ii.re.zon` not ignored, every target listed once, and the install checks
+   `ii.re.zon` and `CHANGELOG.md` not ignored, every target listed once, and the install checks
    (owner, bin dir, a file ii did not install) pass, so a release never gets
    committed only to fail at install. A detached HEAD is a warning.
 2. **Plan:** for each target, show the last release and work out the version
@@ -166,12 +186,13 @@ ii never edits `build.zig.zon` or `Cargo.toml`. Builds get the version from ii.
    1. **Check build** (skipped by `--no-check`): build the release with commit
       `pending`, run `.@"test"`, and make sure nothing tracked changed. A
       failure stops with nothing changed.
-   2. **Commit:** write `ii.re.zon`, commit only it as
-      `<target> <version>: <desc>`, and make an annotated tag
-      `<target>-v<version>`.
+   2. **Commit:** write `ii.re.zon` and the `CHANGELOG.md` entry, commit only
+      those two as `<target> <version>: <desc>` with the changelog text as
+      the body, and make an annotated tag `<target>-v<version>` with the same
+      message (both with `--cleanup=whitespace`, so `#` lines survive).
    3. **Real build** with the release commit, kept in the store. If anything
       from the commit on fails: delete the tag, `git reset --soft HEAD~1`,
-      unstage everything, restore `ii.re.zon`. If a git hook changed other
+      unstage everything, restore `ii.re.zon` and `CHANGELOG.md`. If a git hook changed other
       files, the rollback says so and lists them.
    4. **Install.** If only this fails, the release stands and the error says
       to run `ii <target> --install`.
@@ -260,7 +281,9 @@ target, repo, version, desc, date, commit, and dirty flag.
      detached HEAD warning, installed column in `ii`.
    - Zig stamp via `-Dii-*` options (no cache poisoning), zig builds in their
      own prefix; rust binary found from cargo's JSON output.
-6. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
+6. **Done (2026-12-04).** "install it" in the help, `--changelog` (required)
+   and `CHANGELOG.md`, see `note/ii-changelog-spec.md`.
+7. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
    `mise exec` when the repo has `mise.toml`, apps.
 
 ## Decisions
@@ -280,3 +303,9 @@ target, repo, version, desc, date, commit, and dirty flag.
 - The check build stays, `--no-check` skips it.
 - Dates keep the `yy.mm.dd HH:MM` format.
 - No redo or `--use <id>` for now.
+
+2026-12-04:
+- `ii` stands for "install it".
+- `--changelog` is required with `--release`: ii is meant for agents.
+- One `CHANGELOG.md` per repo; the changelog text is also the commit and tag
+  body; no backfill of older releases.

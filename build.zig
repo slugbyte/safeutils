@@ -58,8 +58,14 @@ pub fn build(b: *std.Build) void {
         const run_test = b.addRunArtifact(integration_test);
         test_step.dependOn(&run_test.step);
 
-        const exe_test_step = b.step(b.fmt("test-{s}", .{exe_name}), b.fmt("Run {s} integration tests", .{exe_name}));
+        // The exe's own inline tests, for pure helpers that are easier to test directly than through the CLI.
+        const unit_test = b.addTest(.{ .root_module = executables[i].root_module });
+        const run_unit_test = b.addRunArtifact(unit_test);
+        test_step.dependOn(&run_unit_test.step);
+
+        const exe_test_step = b.step(b.fmt("test-{s}", .{exe_name}), b.fmt("Run {s} unit and integration tests", .{exe_name}));
         exe_test_step.dependOn(&run_test.step);
+        exe_test_step.dependOn(&run_unit_test.step);
     }
 
     b.getInstallStep().dependOn(build_pkg.readme.addUpdateStep(b));

@@ -130,11 +130,11 @@ Usage: repo-open (--flags)
   -h --help                print this help
 ```
 
-## ii (build and install local CLIs)
+## ii (install it)
 Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
 ```
 Usage: ii (target..) (--flags)
-  Build and install the Zig, Rust, and other CLIs listed in ii.zon.
+  ii (install it): build and install the Zig, Rust, and other CLIs listed in ii.zon.
   ii.zon is found in the current dir or the closest parent dir,
   stopping at the git repo root.
 
@@ -147,24 +147,38 @@ Usage: ii (target..) (--flags)
   ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
 
   Release: (needs a clean working tree, never pushes)
-    ii target.. --release --desc "text" [--major | --minor | --patch | --set-version x.y.z]
-      --desc is required. The version comes from each target's last release in
-      ii.re.zon: --patch (the default when no version flag is given), --minor,
-      or --major bump it; --set-version sets it and must be greater. The first
-      release is always 0.1.0, except with --set-version. With several targets,
-      each gets the same desc and bump.
+    ii target.. --release --desc "text" --changelog "text"
+                [--major | --minor | --patch | --set-version x.y.z]
+      --desc and --changelog are required. The version comes from each target's
+      last release in ii.re.zon: --patch (the default when no version flag is
+      given), --minor, or --major bump it; --set-version sets it and must be
+      greater. The first release is always 0.1.0, except with --set-version.
+      With several targets, each gets the same desc, changelog, and bump.
       For each target, in order:
         1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
-        2. write ii.re.zon, commit it as "<target> <version>: <desc>",
-           tag <target>-v<version>
+        2. write ii.re.zon, add an entry to CHANGELOG.md, commit both as
+           "<target> <version>: <desc>" with the changelog as the message body,
+           tag <target>-v<version> with the same message
         3. build again with the real commit and install that build
       If step 3 fails, the commit and tag are removed. A failed target stops
       the run: targets already released stay released, the rest are skipped.
     Examples:
-      ii trash --release --desc "fix symlink handling"           1.2.3 > 1.2.4
-      ii trash -r --minor --desc "add --backup"                   1.2.3 > 1.3.0
-      ii trash -r --set-version 2.0.0 --desc "new flag names"     1.2.3 > 2.0.0
-      git push --follow-tags                                      publish it
+      ii trash -r --desc "fix symlink handling" --changelog "..."        1.2.3 > 1.2.4
+      ii trash -r --minor --desc "add --backup" --changelog "..."         1.2.3 > 1.3.0
+      ii trash -r --set-version 2.0.0 --desc "x" --changelog "..."        1.2.3 > 2.0.0
+      git push --follow-tags                                              publish it
+
+  CHANGELOG.md: (next to ii.zon, one per repo, newest first)
+    # Changelog
+
+    ## trash 1.2.4 -- 26.12.04 10:12
+
+    fix symlink handling
+
+    <the --changelog text>
+  ii creates the file if it is missing and inserts each new entry above the
+  first line starting with "## ". Everything else is left as it is, so the
+  file can be edited by hand.
 
   Install:
     ii target.. --install   Install the release recorded in ii.re.zon, built from
@@ -260,6 +274,12 @@ Usage: ii (target..) (--flags)
   --set-version x.y.z With --release: release exactly this version, no leading zeros.
   --desc text         With --release (required): the one-line release desc.
                       Can't be empty or start with '-'.
+  --changelog text    With --release (required): a longer overview of what changed,
+                      for CHANGELOG.md and the commit and tag message body.
+                      Markdown, may be several lines. Can't be empty, start
+                      with '-', or have "# " or "## " heading lines outside
+                      ``` fences (those levels are the file title and entry
+                      headings, use "###" and deeper).
   --no-check          With --release: skip the check build and .@"test", commit
                       and tag right away. The commit and tag are still removed
                       if the build fails.

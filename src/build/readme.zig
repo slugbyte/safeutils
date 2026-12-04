@@ -54,7 +54,7 @@ const README_CONTENT =
     \\{s}
     \\```
     \\
-    \\## ii (build and install local CLIs)
+    \\## ii (install it)
     \\Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
     \\```
     \\{s}
