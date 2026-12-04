@@ -3,7 +3,7 @@
 
 ## Summary
 
-Review the current `--undo` implementation against `plan/undo-flag.md`.
+Review the current `--undo` implementation against `note/undo-flag-spec.md`.
 The feature is close, but it is not complete enough to archive the source
 plan yet.
 
@@ -20,7 +20,7 @@ This is a code-review plan for the current implementation in:
 - `src/util/UndoLog.zig`
 - `src/util/clobber_undo.zig`
 
-## Confirmed gaps vs `plan/undo-flag.md`
+## Confirmed gaps vs `note/undo-flag-spec.md`
 
 ### 1. Shared: undo log entries are removed before undo succeeds
 
@@ -311,7 +311,7 @@ and returns early. No extra helpers needed.
 
 ## Archive decision
 
-Do not archive `plan/undo-flag.md` yet.
+Do not archive `note/undo-flag-spec.md` yet.
 
 The implementation is functional enough to pass the current test suite, but it
 still does not meet all of the plan's shared and pre-flight correctness rules.
