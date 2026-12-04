@@ -149,7 +149,10 @@ Usage: ii (target..) (--flags)
   Release: (needs a clean working tree, never pushes)
     ii target.. --release --desc "text" --changelog "text"
                 [--major | --minor | --patch | --set-version x.y.z]
-      --desc and --changelog are required. The version comes from each target's
+      --desc and --changelog are required. Write them like a commit message:
+      --desc is the subject line (short, one line, what changed), --changelog
+      is the body (a thorough overview: what changed, why, and anything a
+      user has to do differently). The version comes from each target's
       last release in ii.re.zon: --patch (the default when no version flag is
       given), --minor, or --major bump it; --set-version sets it and must be
       greater. The first release is always 0.1.0, except with --set-version.
@@ -272,10 +275,13 @@ Usage: ii (target..) (--flags)
   --patch             With --release: bump the patch version, 1.2.3 > 1.2.4.
                       The default when no version flag is given.
   --set-version x.y.z With --release: release exactly this version, no leading zeros.
-  --desc text         With --release (required): the one-line release desc.
-                      Can't be empty or start with '-'.
-  --changelog text    With --release (required): a longer overview of what changed,
-                      for CHANGELOG.md and the commit and tag message body.
+  --desc text         With --release (required): a short description, like the
+                      first line of a commit message. Goes in ii.re.zon, the
+                      commit subject, and the binary's version stamp.
+                      One line, can't be empty or start with '-'.
+  --changelog text    With --release (required): a thorough overview of what
+                      changed, like the body of a commit message. Goes in
+                      CHANGELOG.md and the commit and tag message body.
                       Markdown, may be several lines. Can't be empty, start
                       with '-', or have "# " or "## " heading lines outside
                       ``` fences (those levels are the file title and entry
