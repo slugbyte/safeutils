@@ -36,11 +36,12 @@ pub const help_msg =
     \\                [--major | --minor | --patch | --set-version x.y.z]
     \\      --desc and --changelog are required. Write them like a commit message:
     \\      --desc is the subject line (short, one line, what changed), --changelog
-    \\      is the body (a thorough overview: what changed, why, and anything a
-    \\      user has to do differently). The version comes from each target's
-    \\      last release in ii.re.zon: --patch (the default when no version flag is
-    \\      given), --minor, or --major bump it; --set-version sets it and must be
-    \\      greater. The first release is always 0.1.0, except with --set-version.
+    \\      is the body: a complete but concise list of "- " bullets, one per
+    \\      change, including anything a user has to do differently.
+    \\      The version comes from each target's last release in ii.re.zon:
+    \\      --patch (the default when no version flag is given), --minor, or
+    \\      --major bump it; --set-version sets it and must be greater. The first
+    \\      release is always 0.1.0, except with --set-version.
     \\      With several targets, each gets the same desc, changelog, and bump.
     \\      For each target, in order:
     \\        1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
@@ -61,9 +62,9 @@ pub const help_msg =
     \\
     \\    ## trash 1.2.4 -- 26.12.04 10:12
     \\
-    \\    fix symlink handling
+    \\    > fix symlink handling
     \\
-    \\    <the --changelog text>
+    \\    - <the --changelog bullets>
     \\  ii creates the file if it is missing and inserts each new entry above the
     \\  first line starting with "## ". Everything else is left as it is, so the
     \\  file can be edited by hand.
@@ -164,13 +165,13 @@ pub const help_msg =
     \\                      first line of a commit message. Goes in ii.re.zon, the
     \\                      commit subject, and the binary's version stamp.
     \\                      One line, can't be empty or start with '-'.
-    \\  --changelog text    With --release (required): a thorough overview of what
-    \\                      changed, like the body of a commit message. Goes in
-    \\                      CHANGELOG.md and the commit and tag message body.
-    \\                      Markdown, may be several lines. Can't be empty, start
-    \\                      with '-', or have "# " or "## " heading lines outside
-    \\                      ``` fences (those levels are the file title and entry
-    \\                      headings, use "###" and deeper).
+    \\  --changelog text    With --release (required): every change, like the body of a
+    \\                      commit message. Goes in CHANGELOG.md and the commit and
+    \\                      tag message body. Only "- " bullets, one per line; continue
+    \\                      a long bullet on a line indented by two spaces. No
+    \\                      headings, paragraphs, or blank lines. Example:
+    \\                        --changelog "- add --backup
+    \\                        - --trash no longer follows symlinks"
     \\  --no-check          With --release: skip the check build and .@"test", commit
     \\                      and tag right away. The commit and tag are still removed
     \\                      if the build fails.
@@ -458,10 +459,11 @@ fn validateFlags(ctx: *Context) !void {
         const body = try normalizeChangelog(ctx.arena, changelog);
         if (body.len == 0) {
             try ctx.reporter.pushError("--changelog can't be empty", .{});
-        } else if (changelog[0] == '-') {
-            try ctx.reporter.pushError("--changelog value can't start with '-': {s}", .{changelog});
-        } else if (findChangelogHeading(body)) |line| {
-            try ctx.reporter.pushError("--changelog can't use \"# \" or \"## \" headings, they are CHANGELOG.md's title and entry headings, use \"###\": {s}", .{line});
+        } else if (std.mem.startsWith(u8, changelog, "--")) {
+            // A bullet starts with "- ", a flag with "--": the text was left out.
+            try ctx.reporter.pushError("--changelog value can't start with '--': {s}", .{changelog});
+        } else if (findNonBulletLine(body)) |line| {
+            try ctx.reporter.pushError("--changelog must be a list of \"- \" bullets with no blank lines (continue a bullet on a line indented by two spaces), not: '{s}'", .{line});
         }
     }
     if (ctx.flag_list and ctx.positionals.len > 0) {
@@ -1619,32 +1621,26 @@ fn normalizeChangelog(allocator: Allocator, text: []const u8) ![]const u8 {
     return std.mem.trimEnd(u8, lines.items, "\n");
 }
 
-/// The first line of `body` that is a "# " or "## " heading outside a ``` fence,
-/// or null. Those levels are CHANGELOG.md's title and entry headings.
-fn findChangelogHeading(body: []const u8) ?[]const u8 {
-    var in_fence = false;
+/// The first line of `body` that is not a "- " bullet or a bullet continued on a
+/// line indented by two spaces, or null. The changelog is kept to a concise list,
+/// so headings, paragraphs, and blank lines are refused.
+fn findNonBulletLine(body: []const u8) ?[]const u8 {
     var iter = std.mem.splitScalar(u8, body, '\n');
+    var is_first = true;
     while (iter.next()) |line| {
-        if (std.mem.startsWith(u8, line, "```")) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if (in_fence) continue;
-        if (isTopHeading(line)) return line;
+        const is_bullet = std.mem.startsWith(u8, line, "- ") and util.trim(line[2..]).len > 0;
+        // A continuation only makes sense after a bullet.
+        const is_continuation = !is_first and std.mem.startsWith(u8, line, "  ") and util.trim(line).len > 0;
+        if (!is_bullet and !is_continuation) return line;
+        is_first = false;
     }
     return null;
-}
-
-/// "# x", "## x", "#", or "##": the heading levels CHANGELOG.md uses for itself.
-fn isTopHeading(line: []const u8) bool {
-    if (std.mem.eql(u8, line, "#") or std.mem.eql(u8, line, "##")) return true;
-    return std.mem.startsWith(u8, line, "# ") or std.mem.startsWith(u8, line, "## ");
 }
 
 fn renderChangelogEntry(allocator: Allocator, release: Release, body: []const u8) ![]const u8 {
     std.debug.assert(body.len > 0);
     std.debug.assert(body[body.len - 1] != '\n');
-    return std.fmt.allocPrint(allocator, "## {s} {s} -- {s}\n\n{s}\n\n{s}\n", .{ release.name, release.version, release.date, release.desc, body });
+    return std.fmt.allocPrint(allocator, "## {s} {s} -- {s}\n\n> {s}\n\n{s}\n", .{ release.name, release.version, release.date, release.desc, body });
 }
 
 /// CHANGELOG.md with `entry` added: above the first line starting with "## " (the
@@ -1939,12 +1935,12 @@ const Context = struct {
 const t = std.testing;
 
 const test_release: Release = .{ .name = "tool", .version = "1.2.4", .desc = "fixes", .date = "26.12.04 10:12" };
-const test_entry = "## tool 1.2.4 -- 26.12.04 10:12\n\nfixes\n\nbody\n";
+const test_entry = "## tool 1.2.4 -- 26.12.04 10:12\n\n> fixes\n\n- body\n";
 
-test "TEST: renderChangelogEntry puts heading, desc, and body apart by blank lines" {
+test "TEST: renderChangelogEntry puts heading, quoted desc, and body apart by blank lines" {
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
-    const entry = try renderChangelogEntry(arena_state.allocator(), test_release, "body");
+    const entry = try renderChangelogEntry(arena_state.allocator(), test_release, "- body");
     try t.expectEqualStrings(test_entry, entry);
 }
 
@@ -1995,12 +1991,12 @@ test "TEST: normalizeChangelog turns CRLF into LF and trims trailing spaces and 
     try t.expectEqualStrings("", try normalizeChangelog(arena_state.allocator(), " \n\t\r\n"));
 }
 
-test "TEST: findChangelogHeading finds # and ## lines outside fences only" {
-    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("### fine\n#### fine\n#tag\ntext ## x"));
-    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("```sh\n# a comment\n## also\n```\nafter"));
-    try t.expectEqualStrings("## nope", findChangelogHeading("ok\n## nope\n").?);
-    try t.expectEqualStrings("# nope", findChangelogHeading("# nope").?);
-    try t.expectEqualStrings("##", findChangelogHeading("a\n##").?);
-    // An unclosed fence hides the rest, like markdown renders it.
-    try t.expectEqual(@as(?[]const u8, null), findChangelogHeading("```\n## inside"));
+test "TEST: findNonBulletLine accepts bullets and indented continuations only" {
+    try t.expectEqual(@as(?[]const u8, null), findNonBulletLine("- one\n- two\n  more of two\n- three"));
+    try t.expectEqualStrings("plain text", findNonBulletLine("- one\nplain text").?);
+    try t.expectEqualStrings("### heading", findNonBulletLine("### heading\n- one").?);
+    try t.expectEqualStrings("", findNonBulletLine("- one\n\n- two").?);
+    try t.expectEqualStrings("  not after a bullet", findNonBulletLine("  not after a bullet").?);
+    try t.expectEqualStrings("-", findNonBulletLine("- one\n-").?);
+    try t.expectEqualStrings("-no space", findNonBulletLine("-no space").?);
 }

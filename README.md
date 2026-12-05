@@ -151,11 +151,12 @@ Usage: ii (target..) (--flags)
                 [--major | --minor | --patch | --set-version x.y.z]
       --desc and --changelog are required. Write them like a commit message:
       --desc is the subject line (short, one line, what changed), --changelog
-      is the body (a thorough overview: what changed, why, and anything a
-      user has to do differently). The version comes from each target's
-      last release in ii.re.zon: --patch (the default when no version flag is
-      given), --minor, or --major bump it; --set-version sets it and must be
-      greater. The first release is always 0.1.0, except with --set-version.
+      is the body: a complete but concise list of "- " bullets, one per
+      change, including anything a user has to do differently.
+      The version comes from each target's last release in ii.re.zon:
+      --patch (the default when no version flag is given), --minor, or
+      --major bump it; --set-version sets it and must be greater. The first
+      release is always 0.1.0, except with --set-version.
       With several targets, each gets the same desc, changelog, and bump.
       For each target, in order:
         1. build with II_COMMIT=pending and run .@"test" (skip with --no-check)
@@ -176,9 +177,9 @@ Usage: ii (target..) (--flags)
 
     ## trash 1.2.4 -- 26.12.04 10:12
 
-    fix symlink handling
+    > fix symlink handling
 
-    <the --changelog text>
+    - <the --changelog bullets>
   ii creates the file if it is missing and inserts each new entry above the
   first line starting with "## ". Everything else is left as it is, so the
   file can be edited by hand.
@@ -279,13 +280,13 @@ Usage: ii (target..) (--flags)
                       first line of a commit message. Goes in ii.re.zon, the
                       commit subject, and the binary's version stamp.
                       One line, can't be empty or start with '-'.
-  --changelog text    With --release (required): a thorough overview of what
-                      changed, like the body of a commit message. Goes in
-                      CHANGELOG.md and the commit and tag message body.
-                      Markdown, may be several lines. Can't be empty, start
-                      with '-', or have "# " or "## " heading lines outside
-                      ``` fences (those levels are the file title and entry
-                      headings, use "###" and deeper).
+  --changelog text    With --release (required): every change, like the body of a
+                      commit message. Goes in CHANGELOG.md and the commit and
+                      tag message body. Only "- " bullets, one per line; continue
+                      a long bullet on a line indented by two spaces. No
+                      headings, paragraphs, or blank lines. Example:
+                        --changelog "- add --backup
+                        - --trash no longer follows symlinks"
   --no-check          With --release: skip the check build and .@"test", commit
                       and tag right away. The commit and tag are still removed
                       if the build fails.

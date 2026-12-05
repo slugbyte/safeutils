@@ -129,16 +129,17 @@ One per repo, next to `ii.zon`, newest entry first. Each release adds:
 ```md
 ## <target> <version> -- <date>
 
-<desc>
+> <desc>
 
-<--changelog text>
+- <--changelog bullets>
 ```
 
 A missing file is created with a `# Changelog` title. Otherwise the entry is
 inserted above the first line starting with `## ` (or appended when there is
 none), and everything else is kept byte for byte. `--changelog` is normalized
-(CRLF to LF, trailing whitespace and outer blank lines trimmed) and can't
-have `# ` or `## ` lines outside ``` fences. Details in
+(CRLF to LF, trailing whitespace and outer blank lines trimmed) and must be
+a concise list of `- ` bullets (continuations indented by two spaces), no
+headings or blank lines. Details in
 `note/ii-changelog-spec.md`.
 
 ### Version lives only in `ii.re.zon`
@@ -309,3 +310,5 @@ target, repo, version, desc, date, commit, and dirty flag.
 - `--changelog` is required with `--release`: ii is meant for agents.
 - One `CHANGELOG.md` per repo; the changelog text is also the commit and tag
   body; no backfill of older releases.
+- Entry format: `## <target> <version> -- <date>`, `> <desc>`, then the
+  bullets. `--changelog` is only bullets, complete but concise.

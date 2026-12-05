@@ -631,7 +631,7 @@ fn expectSuccess(result: util.CliResult) !void {
 fn releaseTool(iso: Isolated, dir: std.Io.Dir, extra: []const []const u8) !util.CliResult {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(testing.allocator);
-    try argv.appendSlice(testing.allocator, &.{ "tool", "-r", "--patch", "--desc", "next", "--changelog", "notes" });
+    try argv.appendSlice(testing.allocator, &.{ "tool", "-r", "--patch", "--desc", "next", "--changelog", "- notes" });
     try argv.appendSlice(testing.allocator, extra);
     return iso.run(dir, argv.items);
 }
@@ -1081,7 +1081,7 @@ test "release flags: --set-version, --no-check, and the push hint" {
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    const set = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.5.0", "--desc", "exact", "--changelog", "notes", "--no-check" });
+    const set = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.5.0", "--desc", "exact", "--changelog", "- notes", "--no-check" });
     defer set.deinit();
     try expectSuccess(set);
     try testing.expect(std.mem.indexOf(u8, set.stderr, "release check") == null);
@@ -1093,7 +1093,7 @@ test "release flags: --set-version, --no-check, and the push hint" {
     defer testing.allocator.free(env);
     try expectContains(env, "II_TARGET=tool\n");
 
-    const lower = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.4.9", "--desc", "x", "--changelog", "notes" });
+    const lower = iso.run(tmp.dir, &.{ "tool", "-r", "--set-version", "2.4.9", "--desc", "x", "--changelog", "- notes" });
     defer lower.deinit();
     try testing.expectEqual(@as(?u8, 1), lower.code);
     try expectContains(lower.stderr, "--set-version 2.4.9 must be greater than the last release 2.5.0");
@@ -1232,9 +1232,10 @@ test "conflicting and misplaced flags are errors" {
         .{ .args = &.{ "tool", "--changelog", "x" }, .message = "go with --release" },
         .{ .args = &.{ "tool", "-r", "--desc", "x" }, .message = "--release needs --changelog" },
         .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", " \n\r\n" }, .message = "--changelog can't be empty" },
-        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "--minor" }, .message = "--changelog value can't start with '-'" },
-        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "ok\n## nope" }, .message = "--changelog can't use \"# \" or \"## \" headings" },
-        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "# nope" }, .message = "use \"###\": # nope" },
+        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "--minor" }, .message = "--changelog value can't start with '--'" },
+        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "- ok\n### nope" }, .message = "--changelog must be a list of \"- \" bullets with no blank lines (continue a bullet on a line indented by two spaces), not: '### nope'" },
+        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "a paragraph" }, .message = "not: 'a paragraph'" },
+        .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog", "- one\n\n- two" }, .message = "not: ''" },
         .{ .args = &.{ "tool", "-r", "--desc", "x", "--changelog" }, .message = "--changelog value missing" },
         .{ .args = &.{ "tool", "--desc", "x", "--dev" }, .message = "go with --release" },
         .{ .args = &.{ "tool", "-r" }, .message = "--release needs --desc" },
@@ -1337,7 +1338,7 @@ test "release commits, tags, builds with the commit, and installs: --desc alone 
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "first cut", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "first cut", "--changelog", "- notes" }, "");
     defer result.deinit();
     try expectSuccess(result);
     try expectContains(result.stderr, "tool: no release yet");
@@ -1376,7 +1377,7 @@ test "release with --desc and no version flag bumps the patch, and stdin is neve
     try writeRelease(tmp.dir, "1.2.3");
 
     // Input that the old prompts would have used for a different version and desc.
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "fixes", "--changelog", "notes" }, "9.9.9\nwrong\n");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "fixes", "--changelog", "- notes" }, "9.9.9\nwrong\n");
     defer result.deinit();
     try expectSuccess(result);
     try expectContains(result.stderr, "tool: last release 1.2.3 (26.01.02 03:04) 'release 1.2.3'");
@@ -1399,7 +1400,7 @@ test "release flags bump the version: --major, --minor, --patch from 1.2.3" {
         try setupToolRepo(tmp.dir);
         try writeRelease(tmp.dir, "1.2.3");
 
-        const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", case.flag, "--desc", "no prompts", "--changelog", "notes" }, "");
+        const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", case.flag, "--desc", "no prompts", "--changelog", "- notes" }, "");
         defer result.deinit();
         try expectSuccess(result);
         const subject = try std.fmt.allocPrint(testing.allocator, "tool {s}: no prompts", .{case.version});
@@ -1415,7 +1416,7 @@ test "the first release is 0.1.0 whatever the bump flag" {
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    const major = iso.run(tmp.dir, &.{ "tool", "-r", "--major", "--desc", "first", "--changelog", "notes" });
+    const major = iso.run(tmp.dir, &.{ "tool", "-r", "--major", "--desc", "first", "--changelog", "- notes" });
     defer major.deinit();
     try expectSuccess(major);
     try expectContains(major.stderr, "tool version: 0.1.0\n");
@@ -1447,7 +1448,7 @@ test "release needs a clean working tree" {
     try setupToolRepo(tmp.dir);
     try util.writeFile(tmp.dir, "wip.txt", "wip");
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "--release needs a clean working tree");
@@ -1467,7 +1468,7 @@ test "a failed check build or test commits nothing" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool (test): sh -c 'exit 4'");
@@ -1497,7 +1498,7 @@ test "a failed real build rolls back the release commit and tag" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "nope", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "nope", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: build failed");
@@ -1525,7 +1526,7 @@ test "a build that changes tracked files stops the release" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: the build changed files tracked by git, nothing was committed");
@@ -1545,7 +1546,7 @@ test "an existing tag stops the release before building" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: tag tool-v0.1.0 already exists");
@@ -1590,7 +1591,7 @@ test "releasing several targets commits each and stops at a failure" {
     const count_before = try gitOutput(tmp.dir, &.{ "rev-list", "--count", "HEAD" });
     defer testing.allocator.free(count_before);
 
-    const result = iso.run(tmp.dir, &.{ "aa", "bb", "cc", "--release", "--desc", "first", "--changelog", "notes" });
+    const result = iso.run(tmp.dir, &.{ "aa", "bb", "cc", "--release", "--desc", "first", "--changelog", "- notes" });
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     // Every release is planned before any build.
@@ -1637,17 +1638,17 @@ test "release adds a CHANGELOG.md entry, commits it, and puts the changelog in t
     defer iso.deinit();
     try setupToolRepo(tmp.dir);
 
-    // CRLF, trailing spaces, and outer blank lines get normalized; "###" and fenced "#" lines are kept.
-    const changelog = "\r\n- one  \r\n\n### details\n```sh\n# a comment\n```\n\n";
+    // CRLF, trailing spaces, and outer blank lines get normalized.
+    const changelog = "\r\n- one  \r\n- two\t\n  continued\n\n";
     const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "first cut", "--changelog", changelog }, "");
     defer result.deinit();
     try expectSuccess(result);
 
-    const body = "- one\n\n### details\n```sh\n# a comment\n```";
+    const body = "- one\n- two\n  continued";
     const file = try util.readFile(tmp.dir, "CHANGELOG.md");
     defer testing.allocator.free(file);
     try expectStartsWith(file, "# Changelog\n\n## tool 0.1.0 -- ");
-    try expectEndsWith(file, "\n\nfirst cut\n\n" ++ body ++ "\n");
+    try expectEndsWith(file, "\n\n> first cut\n\n" ++ body ++ "\n");
 
     try expectGitOutput(tmp.dir, &.{ "show", "--name-only", "--format=", "HEAD" }, "CHANGELOG.md\nii.re.zon");
     try expectGitOutput(tmp.dir, &.{ "status", "--porcelain" }, "");
@@ -1666,14 +1667,14 @@ test "a release inserts its entry above the newest one and keeps hand edits" {
     try util.writeFile(tmp.dir, "CHANGELOG.md", original);
     try writeRelease(tmp.dir, "1.2.3");
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "fixes", "--changelog", "new notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "-r", "--desc", "fixes", "--changelog", "- new notes" }, "");
     defer result.deinit();
     try expectSuccess(result);
 
     const file = try util.readFile(tmp.dir, "CHANGELOG.md");
     defer testing.allocator.free(file);
     try expectStartsWith(file, "# Changelog\n\nhand written intro\n\n## tool 1.2.4 -- ");
-    try expectEndsWith(file, "\n\nfixes\n\nnew notes\n\n" ++ original["# Changelog\n\nhand written intro\n\n".len..]);
+    try expectEndsWith(file, "\n\n> fixes\n\n- new notes\n\n" ++ original["# Changelog\n\nhand written intro\n\n".len..]);
 }
 
 test "releasing two targets adds an entry per commit, newest first" {
@@ -1689,7 +1690,7 @@ test "releasing two targets adds an entry per commit, newest first" {
         \\
     );
 
-    const result = iso.run(tmp.dir, &.{ "aa", "bb", "--release", "--desc", "first", "--changelog", "notes" });
+    const result = iso.run(tmp.dir, &.{ "aa", "bb", "--release", "--desc", "first", "--changelog", "- notes" });
     defer result.deinit();
     try expectSuccess(result);
 
@@ -1721,7 +1722,7 @@ test "a rollback puts back the CHANGELOG.md that was there" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "nope", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "nope", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "tool: rolled back, ii.re.zon, CHANGELOG.md, and git are as they were");
@@ -1743,7 +1744,7 @@ test "an ignored CHANGELOG.md stops the release before anything is committed" {
     const head = try gitHead(tmp.dir);
     defer testing.allocator.free(head);
 
-    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "notes" }, "");
+    const result = try runWithInput(iso, tmp.dir, &.{ "tool", "--release", "--desc", "x", "--changelog", "- notes" }, "");
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 1), result.code);
     try expectContains(result.stderr, "CHANGELOG.md is ignored by git, but releases commit it");
