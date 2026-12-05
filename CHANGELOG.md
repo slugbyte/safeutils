@@ -1,5 +1,15 @@
 # Changelog
 
+## ii 0.2.1 -- 26.12.04 22:24
+
+> changelog is bullets only, desc as a quote
+
+- Entries are now "## <target> <version> -- <date>", then "> <desc>", then the bullets
+- --changelog must be a list of "- " bullets; continue a bullet on a line indented by two spaces
+- Headings, paragraphs, and blank lines in --changelog are refused
+- --changelog values may start with "- "; only "--" (a missing value) is refused
+- Help says --desc is the commit subject and --changelog a complete but concise list
+
 ## ii 0.2.0 -- 26.12.04 13:38
 
 > add --changelog
