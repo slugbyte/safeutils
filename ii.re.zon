@@ -25,8 +25,8 @@
     },
     .{
         .name = "ii",
-        .version = "0.2.1",
-        .desc = "changelog is bullets only, desc as a quote",
-        .date = "26.12.04 22:24",
+        .version = "0.3.0",
+        .desc = "release only, add .install for app bundles",
+        .date = "26.12.05 10:19",
     },
 } }

@@ -1,5 +1,21 @@
 # Changelog
 
+## ii 0.3.0 -- 26.12.05 10:19
+
+> release only, add .install for app bundles
+
+- remove dev builds: --dev, <name>-dev installs, and II_VARIANT are gone
+- ii <target> now prints the target's status and builds nothing
+- ii.zon is .spec = 2: remove .dev from every target and set .spec = 2
+- zig targets can list extra files and directories in .install, like a
+  macOS .app bundle or a Linux desktop entry and icon
+- .install destinations start with {bin}, {app} (macOS only), or {data}
+- zig targets with .install get -Dii-bin-dir and must declare it
+- installed.zon is .spec = 2 with a sha256 per destination, the old
+  store is migrated by the first release, install, or undo
+- a failed install puts back what it already replaced
+- --install still rebuilds a tag whose ii.zon is spec 1
+
 ## ii 0.2.1 -- 26.12.04 22:24
 
 > changelog is bullets only, desc as a quote
