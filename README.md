@@ -134,7 +134,7 @@ Usage: repo-open (--flags)
 Build, release, and install the Zig and Rust CLIs listed in `ii.zon`. Every installed version is kept, so `--undo` can go back.
 ```
 Usage: ii (target..) (--flags)
-  ii (install it): build and install the Zig, Rust, and other CLIs listed in ii.zon.
+  ii (install it): release and install the Zig, Rust, and other CLIs listed in ii.zon.
   ii.zon is found in the current dir or the closest parent dir,
   stopping at the git repo root.
 
@@ -143,8 +143,8 @@ Usage: ii (target..) (--flags)
   on any error it exits 1 with the reason on stderr.
 
   ii                        List targets, their last release, and what is installed.
-  ii target..               Dev build each target, in order. Does not install.
-  ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
+  ii target..               The same, for the named targets only. Builds nothing.
+  ii only releases. For a dev build, run the build tool yourself.
 
   Release: (needs a clean working tree, never pushes)
     ii target.. --release --desc "text" --changelog "text"
@@ -189,12 +189,12 @@ Usage: ii (target..) (--flags)
                             its tag in a temporary git worktree with the ii.zon
                             at that tag (or reused from the store). What is
                             checked out doesn't matter.
-  Installs only ever come from a release, never from whatever is checked out
-  (except --dev, as <name>-dev).
+  Installs only ever come from a release, never from whatever is checked out.
 
   Installed files:
-    <bin dir>/<name> is a copy of the build. Every installed build is kept in
-    the store with its sha256, so ii knows the files it put there. A file ii
+    <bin dir>/<name> is a copy of the build, and so is everything a target's
+    .install lists. Every installed build is kept in the store with a sha256
+    per destination, so ii knows what it put there. A file or directory ii
     did not install is never replaced unless --trash or --backup is given.
     The store keeps the last 5 builds of each name, so --undo goes back 5.
 
@@ -205,21 +205,44 @@ Usage: ii (target..) (--flags)
 
   ii.zon:
     .{
-      .spec = 1,  // file format version, so a future ii can migrate it
+      .spec = 2,  // file format version, so a future ii can migrate it
       .targets = .{
         .{
             .name = "trash",  // the target and installed bin name
             .lang = .zig,     // .zig (zig build) .rust (cargo) .cmd (args as argv)
-            .dev = .{"install-trash"},
             .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-trash"},  // run before a release, .{} for none
             // .cmd only: .out = "out/trash",  // where the build leaves the binary
         },
       },
     }
-  .dev, .release, and .@"test" are args for `zig build`, `cargo`, or the
-  whole argv for .cmd. With .rust and .cmd, .dev and .release can't be empty.
+  .release and .@"test" are args for `zig build`, `cargo`, or the
+  whole argv for .cmd. With .rust and .cmd, .release can't be empty.
   Every build runs from the ii.zon dir.
+
+  Installing more than the bin: (.lang = .zig only)
+    A target can list extra files or directories for ii to copy, like a
+    macOS .app bundle or a Linux desktop entry and icon. The build makes
+    them, ii only copies them: it never edits or signs anything.
+        .install = .{
+            .macos = .{
+                .{ "Demo.app", "{app}/Demo.app" },
+            },
+            .linux = .{
+                .{ "share/applications/demo.desktop", "{data}/applications/demo.desktop" },
+            },
+        },
+    Each entry is (path under the zig prefix, destination). ii uses the list
+    for the OS it runs on, and always installs the bin as well.
+    A destination starts with a template, then a path below it:
+      {bin}    the bin dir
+      {app}    ~/Applications (macOS only)
+      {data}   macOS: ~/Library/Application Support
+               Linux: $XDG_DATA_HOME, or ~/.local/share
+    No absolute paths, no ~, no "..". Destinations can't overlap each other
+    or the bin. A source the build did not make is an error, as is a symlink
+    inside a source directory (at most 4096 files, 32 levels deep).
+    A directory is ii's own only while it holds exactly the files ii copied.
 
   Setting up a zig build:
     ii runs `zig build <args> -p <dir> -Dii-target=<name> -Dii-version=<v>
@@ -230,10 +253,14 @@ Usage: ii (target..) (--flags)
         and commit and dirty into every exe
       - have a step for each target that builds and installs only that exe
         as bin/<name> (like `install-<name>`), and a step that runs only
-        its tests (like `test-<name>`), for .dev, .release, and .@"test"
+        its tests (like `test-<name>`), for .release and .@"test"
       - not set the prefix, ii sets it so zig-out is left alone
       - not read git, the clock, or env vars for the stamp: zig caches the
         configure step on the -D options, a plain `zig build` stays cached
+      - with .install only: declare ii-bin-dir too. ii passes
+        -Dii-bin-dir=<absolute bin dir> so the build can write the bin's
+        path into what it makes (a desktop entry's Exec= line), and install
+        every .install source into the prefix in the same step
     For example:
       const ii_target = b.option([]const u8, "ii-target", "set by ii");
       const ii_version = b.option([]const u8, "ii-version", "set by ii") orelse "0.0.0";
@@ -252,7 +279,7 @@ Usage: ii (target..) (--flags)
     ii runs `cargo <args> --message-format=json-render-diagnostics` with the
     stamp in env vars, and installs the executable cargo reports: the only one,
     or the one named <name>. So:
-      - .dev and .release are `build` commands, like .{ "build", "--bin", "x" }
+      - .release is a `build` command, like .{ "build", "--bin", "x" }
         or .{ "build", "--release", "--manifest-path", "sub/Cargo.toml" }
       - if the build makes several executables, add `--bin <name>`
       - read the stamp at compile time, cargo rebuilds when it changes:
@@ -263,8 +290,8 @@ Usage: ii (target..) (--flags)
       - print II_VERSION in --version, not CARGO_PKG_VERSION: ii never
         changes Cargo.toml
     The env vars: II_TARGET II_VERSION II_DESC II_DATE II_COMMIT
-    II_DIRTY (1 or 0) II_VARIANT (dev or release). A plain `cargo build`
-    has none of them.
+    II_DIRTY (always 0: ii only builds a clean tree or a tag). A plain
+    `cargo build` has none of them.
 
   Setting up a cmd build:
     ii runs the args as a command with the same env vars, then installs .out.
@@ -291,15 +318,13 @@ Usage: ii (target..) (--flags)
                       and tag right away. The commit and tag are still removed
                       if the build fails.
   -i --install        Install the recorded release of each target.
-  -d --dev            Install a dev build as <name>-dev. With --undo, --history:
-                      use <name>-dev.
   -u --undo           Undo the last install of each target.
   --history           List the installed versions of each target.
   -l --list           List everything ii has installed.
-  --force             With --release, --install, --dev: install over a <name> that
+  --force             With --release, --install: install over a <name> that
                       another repo's target installed.
-  -t --trash          With --release, --install, --dev, --undo: trash a file at <name>
-                      that ii did not install.
+  -t --trash          With --release, --install, --undo: trash what is at a
+                      destination and ii did not install.
   -b --backup         Same, but move it to <name>.backup~.
   --bin-dir dir       Install dir. env: SAFEUTILS_II_BIN_DIR (default: ~/.local/bin)
   --store-dir dir     Install history and every installed build.

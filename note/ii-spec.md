@@ -1,6 +1,13 @@
 # ii
 > created: 2026-12-02, redesigned: 2026-12-03
 
+> Changed by `note/ii-app-spec.md` (2026-12-05): ii only releases (no dev
+> builds, `.dev`, `--dev`, or `II_VARIANT`), `ii.zon` is `.spec = 2`, a
+> target can install more than its bin with `.install`, and the store keeps
+> `builds/<name>/<id>/<n>` with `installed.zon` at `.spec = 2`. Where the two
+> notes differ, that one is current; the sections below that still mention
+> dev builds describe the design before it.
+
 ## Summary
 
 A safeutils executable, `ii` ("install it"), that builds the Zig, Rust, and other CLIs in a
@@ -29,8 +36,7 @@ Scope: CLIs only. Apps (.app bundles, .desktop files, icons) come later.
 
 ```
 ii                          List targets: last release and what is installed.
-ii <target>..               Dev build each target. Does not install.
-ii <target>.. --dev         Dev build and install each as <name>-dev.
+ii <target>..               The same list, for the named targets only.
 ii <target>.. --release --desc "x" --changelog "longer text"
                             Check build and test, commit, tag, build, install.
                             One commit per target. --desc and --changelog are
@@ -67,19 +73,17 @@ migrates the old one in `parseFile`.
 
 ```zon
 .{
-    .spec = 1,
+    .spec = 2,
     .targets = .{
         .{
             .name = "trash",   // target name and installed bin name
             .lang = .zig,
-            .dev = .{"install-trash"},
             .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-trash"},   // .{} for none
         },
         .{
             .name = "rg2",
             .lang = .rust,
-            .dev = .{ "build", "--bin", "rg2" },
             .release = .{ "build", "--release", "--bin", "rg2" },
             .@"test" = .{"test"},
         },
@@ -284,8 +288,10 @@ target, repo, version, desc, date, commit, and dirty flag.
      own prefix; rust binary found from cargo's JSON output.
 6. **Done (2026-12-04).** "install it" in the help, `--changelog` (required)
    and `CHANGELOG.md`, see `note/ii-changelog-spec.md`.
-7. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
-   `mise exec` when the repo has `mise.toml`, apps.
+7. **Done (2026-12-05).** Release only, `.install`, and the store with
+   installs, see `note/ii-app-spec.md`.
+8. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
+   `mise exec` when the repo has `mise.toml`.
 
 ## Decisions
 

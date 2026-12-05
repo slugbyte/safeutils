@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const util = @import("util");
 const build_option = @import("build_option");
 const Store = @import("ii/Store.zig");
@@ -19,7 +20,7 @@ pub const changelog_file_name = "CHANGELOG.md";
 
 pub const help_msg =
     \\Usage: ii (target..) (--flags)
-    \\  ii (install it): build and install the Zig, Rust, and other CLIs listed in ii.zon.
+    \\  ii (install it): release and install the Zig, Rust, and other CLIs listed in ii.zon.
     \\  ii.zon is found in the current dir or the closest parent dir,
     \\  stopping at the git repo root.
     \\
@@ -28,8 +29,8 @@ pub const help_msg =
     \\  on any error it exits 1 with the reason on stderr.
     \\
     \\  ii                        List targets, their last release, and what is installed.
-    \\  ii target..               Dev build each target, in order. Does not install.
-    \\  ii target.. --dev         Dev build and install each as <name>-dev, next to <name>.
+    \\  ii target..               The same, for the named targets only. Builds nothing.
+    \\  ii only releases. For a dev build, run the build tool yourself.
     \\
     \\  Release: (needs a clean working tree, never pushes)
     \\    ii target.. --release --desc "text" --changelog "text"
@@ -74,12 +75,12 @@ pub const help_msg =
     \\                            its tag in a temporary git worktree with the ii.zon
     \\                            at that tag (or reused from the store). What is
     \\                            checked out doesn't matter.
-    \\  Installs only ever come from a release, never from whatever is checked out
-    \\  (except --dev, as <name>-dev).
+    \\  Installs only ever come from a release, never from whatever is checked out.
     \\
     \\  Installed files:
-    \\    <bin dir>/<name> is a copy of the build. Every installed build is kept in
-    \\    the store with its sha256, so ii knows the files it put there. A file ii
+    \\    <bin dir>/<name> is a copy of the build, and so is everything a target's
+    \\    .install lists. Every installed build is kept in the store with a sha256
+    \\    per destination, so ii knows what it put there. A file or directory ii
     \\    did not install is never replaced unless --trash or --backup is given.
     \\    The store keeps the last 5 builds of each name, so --undo goes back 5.
     \\
@@ -90,21 +91,44 @@ pub const help_msg =
     \\
     \\  ii.zon:
     \\    .{
-    \\      .spec = 1,  // file format version, so a future ii can migrate it
+    \\      .spec = 2,  // file format version, so a future ii can migrate it
     \\      .targets = .{
     \\        .{
     \\            .name = "trash",  // the target and installed bin name
     \\            .lang = .zig,     // .zig (zig build) .rust (cargo) .cmd (args as argv)
-    \\            .dev = .{"install-trash"},
     \\            .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
     \\            .@"test" = .{"test-trash"},  // run before a release, .{} for none
     \\            // .cmd only: .out = "out/trash",  // where the build leaves the binary
     \\        },
     \\      },
     \\    }
-    \\  .dev, .release, and .@"test" are args for `zig build`, `cargo`, or the
-    \\  whole argv for .cmd. With .rust and .cmd, .dev and .release can't be empty.
+    \\  .release and .@"test" are args for `zig build`, `cargo`, or the
+    \\  whole argv for .cmd. With .rust and .cmd, .release can't be empty.
     \\  Every build runs from the ii.zon dir.
+    \\
+    \\  Installing more than the bin: (.lang = .zig only)
+    \\    A target can list extra files or directories for ii to copy, like a
+    \\    macOS .app bundle or a Linux desktop entry and icon. The build makes
+    \\    them, ii only copies them: it never edits or signs anything.
+    \\        .install = .{
+    \\            .macos = .{
+    \\                .{ "Demo.app", "{app}/Demo.app" },
+    \\            },
+    \\            .linux = .{
+    \\                .{ "share/applications/demo.desktop", "{data}/applications/demo.desktop" },
+    \\            },
+    \\        },
+    \\    Each entry is (path under the zig prefix, destination). ii uses the list
+    \\    for the OS it runs on, and always installs the bin as well.
+    \\    A destination starts with a template, then a path below it:
+    \\      {bin}    the bin dir
+    \\      {app}    ~/Applications (macOS only)
+    \\      {data}   macOS: ~/Library/Application Support
+    \\               Linux: $XDG_DATA_HOME, or ~/.local/share
+    \\    No absolute paths, no ~, no "..". Destinations can't overlap each other
+    \\    or the bin. A source the build did not make is an error, as is a symlink
+    \\    inside a source directory (at most 4096 files, 32 levels deep).
+    \\    A directory is ii's own only while it holds exactly the files ii copied.
     \\
     \\  Setting up a zig build:
     \\    ii runs `zig build <args> -p <dir> -Dii-target=<name> -Dii-version=<v>
@@ -115,10 +139,14 @@ pub const help_msg =
     \\        and commit and dirty into every exe
     \\      - have a step for each target that builds and installs only that exe
     \\        as bin/<name> (like `install-<name>`), and a step that runs only
-    \\        its tests (like `test-<name>`), for .dev, .release, and .@"test"
+    \\        its tests (like `test-<name>`), for .release and .@"test"
     \\      - not set the prefix, ii sets it so zig-out is left alone
     \\      - not read git, the clock, or env vars for the stamp: zig caches the
     \\        configure step on the -D options, a plain `zig build` stays cached
+    \\      - with .install only: declare ii-bin-dir too. ii passes
+    \\        -Dii-bin-dir=<absolute bin dir> so the build can write the bin's
+    \\        path into what it makes (a desktop entry's Exec= line), and install
+    \\        every .install source into the prefix in the same step
     \\    For example:
     \\      const ii_target = b.option([]const u8, "ii-target", "set by ii");
     \\      const ii_version = b.option([]const u8, "ii-version", "set by ii") orelse "0.0.0";
@@ -137,7 +165,7 @@ pub const help_msg =
     \\    ii runs `cargo <args> --message-format=json-render-diagnostics` with the
     \\    stamp in env vars, and installs the executable cargo reports: the only one,
     \\    or the one named <name>. So:
-    \\      - .dev and .release are `build` commands, like .{ "build", "--bin", "x" }
+    \\      - .release is a `build` command, like .{ "build", "--bin", "x" }
     \\        or .{ "build", "--release", "--manifest-path", "sub/Cargo.toml" }
     \\      - if the build makes several executables, add `--bin <name>`
     \\      - read the stamp at compile time, cargo rebuilds when it changes:
@@ -148,8 +176,8 @@ pub const help_msg =
     \\      - print II_VERSION in --version, not CARGO_PKG_VERSION: ii never
     \\        changes Cargo.toml
     \\    The env vars: II_TARGET II_VERSION II_DESC II_DATE II_COMMIT
-    \\    II_DIRTY (1 or 0) II_VARIANT (dev or release). A plain `cargo build`
-    \\    has none of them.
+    \\    II_DIRTY (always 0: ii only builds a clean tree or a tag). A plain
+    \\    `cargo build` has none of them.
     \\
     \\  Setting up a cmd build:
     \\    ii runs the args as a command with the same env vars, then installs .out.
@@ -176,15 +204,13 @@ pub const help_msg =
     \\                      and tag right away. The commit and tag are still removed
     \\                      if the build fails.
     \\  -i --install        Install the recorded release of each target.
-    \\  -d --dev            Install a dev build as <name>-dev. With --undo, --history:
-    \\                      use <name>-dev.
     \\  -u --undo           Undo the last install of each target.
     \\  --history           List the installed versions of each target.
     \\  -l --list           List everything ii has installed.
-    \\  --force             With --release, --install, --dev: install over a <name> that
+    \\  --force             With --release, --install: install over a <name> that
     \\                      another repo's target installed.
-    \\  -t --trash          With --release, --install, --dev, --undo: trash a file at <name>
-    \\                      that ii did not install.
+    \\  -t --trash          With --release, --install, --undo: trash what is at a
+    \\                      destination and ii did not install.
     \\  -b --backup         Same, but move it to <name>.backup~.
     \\  --bin-dir dir       Install dir. env: SAFEUTILS_II_BIN_DIR (default: ~/.local/bin)
     \\  --store-dir dir     Install history and every installed build.
@@ -196,11 +222,12 @@ pub const help_msg =
 
 const Lang = enum { zig, rust, cmd };
 
-const VariantKind = enum { dev, release };
-
-/// the file format version of ii.zon and ii.re.zon. bump it when either
-/// format changes, and teach parseFile to migrate the older one
-const spec_version: u32 = 1;
+/// The file format version of ii.zon. Bump it when the format changes, and
+/// keep the older shape readable for `--install` from an old tag (tagConfig).
+const config_spec_version: u32 = 2;
+/// The file format version of ii.re.zon. It has its own version because ii
+/// writes this file: bumping it would rewrite every repo's release record.
+const release_spec_version: u32 = 1;
 
 /// ii.zon
 const ConfigFile = struct {
@@ -214,15 +241,188 @@ const ReleaseFile = struct {
     releases: []const Release,
 };
 
-/// one entry of ii.zon. .dev, .release, and .test are `zig build <args>`,
+/// one entry of ii.zon. .release and .test are `zig build <args>`,
 /// `cargo <args>`, or `<args>` for .cmd
 const TargetConfig = struct {
     /// target name and installed bin name
     name: []const u8,
     lang: Lang,
-    dev: []const []const u8,
     release: []const []const u8,
     /// run before a release, empty for none
+    @"test": []const []const u8,
+    out: ?[]const u8 = null,
+    /// extra things to install next to the bin, zig targets only
+    install: InstallConfig = .{},
+};
+
+/// one entry of a target's .install list: (path under the zig prefix, destination)
+const InstallPair = struct { []const u8, []const u8 };
+
+/// a target's .install: extra things to copy next to the bin, one list per OS
+const InstallConfig = struct {
+    macos: []const InstallPair = &.{},
+    linux: []const InstallPair = &.{},
+
+    fn isEmpty(self: InstallConfig) bool {
+        return self.macos.len == 0 and self.linux.len == 0;
+    }
+
+    /// the list for the OS ii runs on
+    fn host(self: InstallConfig) []const InstallPair {
+        return switch (builtin.os.tag) {
+            .macos => self.macos,
+            .linux => self.linux,
+            else => &.{},
+        };
+    }
+};
+
+/// The most entries one .install list may hold.
+const INSTALL_ENTRIES_MAX: usize = 64;
+
+const Os = enum { macos, linux };
+
+/// The base directories a destination can start with, written `{name}/...`.
+/// ii never writes an .install entry anywhere else.
+const Template = enum {
+    bin,
+    app,
+    data,
+
+    fn definedOn(self: Template, os: Os) bool {
+        return switch (self) {
+            .bin, .data => true,
+            // Linux has no per-user applications dir, a desktop entry goes in {data}.
+            .app => os == .macos,
+        };
+    }
+};
+
+const Destination = struct {
+    template: Template,
+    /// the path below the template dir, at least one part
+    rest: []const u8,
+};
+
+/// names ii uses beside a destination, so nothing may be installed under them
+const RESERVED_SUFFIXES = [_][]const u8{ ".ii-tmp", ".ii-old", ".backup~" };
+
+/// true for a relative path made of plain parts: none empty, `.`, or `..`
+fn isPlainRelativePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0) return false;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (std.mem.indexOfScalar(u8, part, 0) != null) return false;
+    }
+    return true;
+}
+
+/// why `text` is not a destination ii accepts, or null when it is one
+fn destinationProblem(text: []const u8) ?[]const u8 {
+    const template_hint = "must start with a template: {bin}/, {app}/, or {data}/";
+    if (text.len == 0 or text[0] != '{') return template_hint;
+    const close = std.mem.indexOfScalar(u8, text, '}') orelse return template_hint;
+    if (std.meta.stringToEnum(Template, text[1..close]) == null) return "has an unknown template (templates: {bin}, {app}, {data})";
+    // A bare template would make the base directory itself the destination.
+    if (close + 1 >= text.len or text[close + 1] != '/') return "needs a path after the template, like {data}/applications/x.desktop";
+    const rest = text[close + 2 ..];
+    if (!isPlainRelativePath(rest)) return "needs a plain path after the template (no empty, '.', or '..' parts)";
+    if (std.mem.indexOfAny(u8, rest, "{}") != null) return "can only have a template at the start";
+    for (RESERVED_SUFFIXES) |suffix| {
+        if (std.mem.endsWith(u8, rest, suffix)) return "can't end in .ii-tmp, .ii-old, or .backup~, ii uses those names";
+    }
+    return null;
+}
+
+/// the parts of a destination that passed destinationProblem
+fn splitDestination(text: []const u8) Destination {
+    std.debug.assert(destinationProblem(text) == null);
+    const close = std.mem.indexOfScalar(u8, text, '}').?;
+    return .{
+        .template = std.meta.stringToEnum(Template, text[1..close]).?,
+        .rest = text[close + 2 ..],
+    };
+}
+
+/// True when one path is the other or inside it. ASCII case is ignored,
+/// because the default macOS volume treats `Foo.app` and `foo.app` as one.
+fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    const short = if (a.len <= b.len) a else b;
+    const long = if (a.len <= b.len) b else a;
+    if (!std.ascii.startsWithIgnoreCase(long, short)) return false;
+    return long.len == short.len or long[short.len] == '/';
+}
+
+/// Check a target's .install list, every OS's list on any host, so a mistake
+/// in the other OS's list is found here and not on that machine. Pushes an
+/// error per problem and returns false when there was one.
+fn checkInstallConfig(ctx: *Context, config_path: []const u8, config: TargetConfig) !bool {
+    if (config.install.isEmpty()) return true;
+    const name = config.name;
+    if (config.lang != .zig) {
+        try ctx.reporter.pushError("{s}: target {s}: .install is for .lang = .zig only, ii copies from the zig prefix", .{ config_path, name });
+        return false;
+    }
+    var ok = true;
+    const bin_destination = try util.fmt(ctx.arena, "{{bin}}/{s}", .{name});
+    const lists = [_]struct { os: Os, pairs: []const InstallPair }{
+        .{ .os = .macos, .pairs = config.install.macos },
+        .{ .os = .linux, .pairs = config.install.linux },
+    };
+    for (lists) |list| {
+        if (list.pairs.len > INSTALL_ENTRIES_MAX) {
+            try ctx.reporter.pushError("{s}: target {s}: .install.{t} has {d} entries, the most is {d}", .{ config_path, name, list.os, list.pairs.len, INSTALL_ENTRIES_MAX });
+            ok = false;
+            continue;
+        }
+        for (list.pairs, 0..) |pair, index| {
+            const source = pair[0];
+            const destination = pair[1];
+            if (!isPlainRelativePath(source)) {
+                try ctx.reporter.pushError("{s}: target {s}: .install.{t} source '{s}' must be a path under the zig prefix (no empty, '.', or '..' parts)", .{ config_path, name, list.os, source });
+                ok = false;
+            }
+            if (destinationProblem(destination)) |problem| {
+                try ctx.reporter.pushError("{s}: target {s}: .install.{t} destination '{s}' {s}", .{ config_path, name, list.os, destination, problem });
+                ok = false;
+                continue;
+            }
+            const template = splitDestination(destination).template;
+            if (!template.definedOn(list.os)) {
+                try ctx.reporter.pushError("{s}: target {s}: .install.{t} destination '{s}': {{{t}}} is not defined on {t}", .{ config_path, name, list.os, destination, template, list.os });
+                ok = false;
+            }
+            if (pathsOverlap(destination, bin_destination)) {
+                try ctx.reporter.pushError("{s}: target {s}: .install.{t} destination '{s}' overlaps the bin, which ii always installs", .{ config_path, name, list.os, destination });
+                ok = false;
+            }
+            for (list.pairs[0..index]) |earlier| {
+                if (destinationProblem(earlier[1]) != null) continue;
+                if (pathsOverlap(destination, earlier[1])) {
+                    try ctx.reporter.pushError("{s}: target {s}: .install.{t} destinations '{s}' and '{s}' overlap", .{ config_path, name, list.os, earlier[1], destination });
+                    ok = false;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+/// ii.zon as it was with .spec = 1. Only read from a release tag, so that
+/// `--install` can still rebuild a release made before spec 2.
+const ConfigFileV1 = struct {
+    spec: u32,
+    targets: []const TargetConfigV1,
+};
+
+const TargetConfigV1 = struct {
+    name: []const u8,
+    lang: Lang,
+    /// Parsed so the old file is accepted, never used: ii no longer makes dev builds.
+    dev: []const []const u8,
+    release: []const []const u8,
     @"test": []const []const u8,
     out: ?[]const u8 = null,
 };
@@ -306,10 +506,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (ctx.flag_undo or ctx.flag_history) {
         try resolveDirs(&ctx);
-        // names are bin names, so this works from any dir
-        var store = try openStore(&ctx);
+        // names are bin names, so this works from any dir. --history only reads.
+        var store = if (ctx.flag_undo) try openStoreForWrite(&ctx) else try openStore(&ctx);
         for (ctx.positionals, 0..) |name, i| {
-            undoOrHistory(&ctx, &store, try installName(&ctx, name)) catch |err| switch (err) {
+            undoOrHistory(&ctx, &store, name) catch |err| switch (err) {
                 error.Failed => try exitSkipped(&ctx, ctx.positionals[i + 1 ..]),
                 else => return err,
             };
@@ -320,7 +520,9 @@ pub fn main(init: std.process.Init) !void {
     const project = try loadProject(&ctx);
 
     if (ctx.positionals.len == 0) {
-        try listTargets(&ctx, project);
+        var all: std.ArrayList(*const Target) = .empty;
+        for (project.targets) |*target| try all.append(arena, target);
+        try listTargets(&ctx, project, all.items);
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
@@ -337,25 +539,29 @@ pub fn main(init: std.process.Init) !void {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
-    const stamp = try readStamp(&ctx, project.root);
+    if (!ctx.flag_release and !ctx.flag_install) {
+        // Status only: no git and no build, ii makes nothing but releases.
+        try listTargets(&ctx, project, targets.items);
+        ctx.reporter.EXIT_WITH_REPORT(0);
+    }
+
     // builds use the store dir for their output
     try resolveDirs(&ctx);
 
     if (ctx.flag_release) {
-        try resolveDirs(&ctx);
+        const stamp = try readStamp(&ctx, project.root);
         try releaseTargets(&ctx, project, targets.items, stamp);
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
     if (ctx.flag_install) {
-        try resolveDirs(&ctx);
-        var store = try openStore(&ctx);
+        var store = try openStoreForWrite(&ctx);
         for (targets.items) |target| {
             if (target.release == null) {
                 try ctx.reporter.pushError("{s}: no release in {s}, make one with --release", .{ target.name, release_file_name });
                 continue;
             }
-            checkInstall(&ctx, project, &store, target.*, target.name) catch |err| switch (err) {
+            checkInstall(&ctx, project, &store, target.*) catch |err| switch (err) {
                 error.Failed => {},
                 else => return err,
             };
@@ -370,33 +576,8 @@ pub fn main(init: std.process.Init) !void {
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 
-    if (ctx.flag_dev) {
-        try resolveDirs(&ctx);
-        var store = try openStore(&ctx);
-        for (targets.items) |target| {
-            checkInstall(&ctx, project, &store, target.*, try installNameFor(&ctx, target.*, .dev)) catch |err| switch (err) {
-                error.Failed => {},
-                else => return err,
-            };
-        }
-        if (ctx.reporter.isError()) ctx.reporter.EXIT_WITH_REPORT(1);
-        for (targets.items, 0..) |target, i| {
-            installDev(&ctx, project, &store, target.*, stamp) catch |err| switch (err) {
-                error.Failed => try exitSkipped(&ctx, ctx.positionals[i + 1 ..]),
-                else => return err,
-            };
-        }
-        ctx.reporter.EXIT_WITH_REPORT(0);
-    }
-
-    for (targets.items, 0..) |target, i| {
-        _ = buildTarget(&ctx, project, target.*, .dev, stamp) catch |err| switch (err) {
-            error.Failed => try exitSkipped(&ctx, ctx.positionals[i + 1 ..]),
-            else => return err,
-        };
-    }
-
-    ctx.reporter.EXIT_WITH_REPORT(0);
+    // validateFlags leaves only the modes handled above.
+    unreachable;
 }
 
 fn validateFlags(ctx: *Context) !void {
@@ -408,18 +589,15 @@ fn validateFlags(ctx: *Context) !void {
     if (mode_count > 1) {
         try ctx.reporter.pushError("--release, --install, --undo, --history, and --list can't be combined", .{});
     }
-    if (ctx.flag_dev and (ctx.flag_release or ctx.flag_install or ctx.flag_list)) {
-        try ctx.reporter.pushError("--dev can't be combined with --release, --install, or --list", .{});
-    }
-    const installs = ctx.flag_release or ctx.flag_install or (ctx.flag_dev and !(ctx.flag_undo or ctx.flag_history));
+    const installs = ctx.flag_release or ctx.flag_install;
     if (ctx.flag_force and !installs) {
-        try ctx.reporter.pushError("--force goes with --release, --install, or --dev", .{});
+        try ctx.reporter.pushError("--force goes with --release or --install", .{});
     }
     if (ctx.flag_trash and ctx.flag_backup) {
         try ctx.reporter.pushError("--trash and --backup can't be combined", .{});
     }
     if ((ctx.flag_trash or ctx.flag_backup) and !(installs or ctx.flag_undo)) {
-        try ctx.reporter.pushError("--trash and --backup go with --release, --install, --dev, or --undo", .{});
+        try ctx.reporter.pushError("--trash and --backup go with --release, --install, or --undo", .{});
     }
     const bump_count = @as(u8, @intFromBool(ctx.flag_major)) +
         @intFromBool(ctx.flag_minor) +
@@ -470,7 +648,6 @@ fn validateFlags(ctx: *Context) !void {
         try ctx.reporter.pushError("--list takes no targets", .{});
     }
     if (ctx.positionals.len == 0) {
-        if (ctx.flag_dev and !ctx.flag_list) try ctx.reporter.pushError("--dev needs a target", .{});
         if (ctx.flag_release) try ctx.reporter.pushError("--release needs a target", .{});
         if (ctx.flag_install) try ctx.reporter.pushError("--install needs a target", .{});
         if (ctx.flag_undo) try ctx.reporter.pushError("--undo needs a target", .{});
@@ -494,7 +671,8 @@ fn exitSkipped(ctx: *Context, skipped: []const []const u8) !noreturn {
     ctx.reporter.EXIT_WITH_REPORT(1);
 }
 
-fn listTargets(ctx: *Context, project: Project) !void {
+/// print the status line of each of `targets`: last release and what is installed
+fn listTargets(ctx: *Context, project: Project, targets: []const *const Target) !void {
     if (project.targets.len == 0) {
         util.log("no targets in {s}", .{project.config_path});
         return;
@@ -506,12 +684,12 @@ fn listTargets(ctx: *Context, project: Project) !void {
     var store: ?Store = Store.load(ctx.arena, ctx.gpa, ctx.io, ctx.store_dir, &error_message) catch null;
 
     var name_width: usize = 0;
-    for (project.targets) |target| name_width = @max(name_width, target.name.len);
+    for (targets) |target| name_width = @max(name_width, target.name.len);
 
     util.log("targets in {s}", .{project.config_path});
-    for (project.targets) |target| {
+    for (targets) |target| {
         const pad = padding(name_width, target.name.len);
-        const installed = if (store) |*s| try installedSummary(ctx, s, project, target) else "";
+        const installed = if (store) |*s| try installedSummary(ctx, s, project, target.*) else "";
         if (target.release) |release| {
             util.log("  {s}{s}  {s: <4}  {s} ({s}) '{s}'{s}", .{ target.name, pad, @tagName(target.config.lang), release.version, release.date, release.desc, installed });
         } else {
@@ -520,18 +698,14 @@ fn listTargets(ctx: *Context, project: Project) !void {
     }
 }
 
-/// "  installed: <id>, dev: <id>" for what ii installed of this target, or ""
+/// "  installed: <id>" for what ii installed under this target's name, or ""
 fn installedSummary(ctx: *Context, store: *Store, project: Project, target: Target) ![]const u8 {
+    const entry = store.get(target.name) orelse return "";
+    const build = entry.current() orelse return "";
     var out: std.ArrayList(u8) = .empty;
-    const names = [_][]const u8{ target.name, try installNameFor(ctx, target, .dev) };
-    const labels = [_][]const u8{ "installed", "dev" };
-    for (names, labels) |name, label| {
-        const entry = store.get(name) orelse continue;
-        const build = entry.current() orelse continue;
-        try out.print(ctx.arena, "{s}{s}: {s}", .{ if (out.items.len == 0) "  " else ", ", label, build.id });
-        const ours = std.mem.eql(u8, build.repo, project.root) and std.mem.eql(u8, build.target, target.name);
-        if (!ours) try out.print(ctx.arena, " (from {s} in {s})", .{ build.target, build.repo });
-    }
+    try out.print(ctx.arena, "  installed: {s}", .{build.id});
+    const ours = std.mem.eql(u8, build.repo, project.root) and std.mem.eql(u8, build.target, target.name);
+    if (!ours) try out.print(ctx.arena, " (from {s} in {s})", .{ build.target, build.repo });
     return out.items;
 }
 
@@ -571,10 +745,10 @@ fn loadProjectOptional(ctx: *Context) !?Project {
         try ctx.reporter.pushError("could not read {s}", .{config_path});
         ctx.reporter.EXIT_WITH_REPORT(1);
     };
-    const configs = (try parseFile(ctx, ConfigFile, config_source, config_path)).targets;
+    const configs = (try parseFile(ctx, ConfigFile, config_spec_version, config_source, config_path)).targets;
 
     const releases = if (try readFileZ(ctx, release_path)) |release_source|
-        (try parseFile(ctx, ReleaseFile, release_source, release_path)).releases
+        (try parseFile(ctx, ReleaseFile, release_spec_version, release_source, release_path)).releases
     else
         &.{};
 
@@ -599,21 +773,15 @@ fn loadProjectOptional(ctx: *Context) !?Project {
                 break;
             }
         }
-        if (config.lang != .zig) {
-            inline for (.{ "dev", "release" }) |kind| {
-                if (@field(config, kind).len == 0) {
-                    try ctx.reporter.pushError("{s}: target {s}: .lang = .{t} needs .{s} args", .{ config_path, name, config.lang, kind });
-                }
-            }
+        if (config.lang != .zig and config.release.len == 0) {
+            try ctx.reporter.pushError("{s}: target {s}: .lang = .{t} needs .release args", .{ config_path, name, config.lang });
         }
         if (config.lang == .zig) {
             if (config.out != null) {
                 try ctx.reporter.pushError("{s}: target {s}: .lang = .zig takes no .out, ii builds into its own prefix", .{ config_path, name });
             }
-            inline for (.{ "dev", "release" }) |kind| {
-                if (setsPrefix(@field(config, kind))) {
-                    try ctx.reporter.pushError("{s}: target {s}: .{s} can't set -p/--prefix, ii sets it", .{ config_path, name, kind });
-                }
+            if (setsPrefix(config.release)) {
+                try ctx.reporter.pushError("{s}: target {s}: .release can't set -p/--prefix, ii sets it", .{ config_path, name });
             }
         }
         if (config.lang == .rust and config.out != null) {
@@ -622,6 +790,8 @@ fn loadProjectOptional(ctx: *Context) !?Project {
         if (config.lang == .cmd and config.out == null) {
             try ctx.reporter.pushError("{s}: target {s}: .lang = .cmd needs .out", .{ config_path, name });
         }
+        // Pushes its own errors, which stop the run below.
+        _ = try checkInstallConfig(ctx, config_path, config);
 
         var release: ?Release = null;
         for (releases) |entry| {
@@ -662,7 +832,7 @@ fn findRoot(ctx: *Context) !?[]const u8 {
 }
 
 /// parse ii.zon or ii.re.zon, exits on a broken file or another .spec
-fn parseFile(ctx: *Context, comptime T: type, source: [:0]const u8, path: []const u8) !T {
+fn parseFile(ctx: *Context, comptime T: type, spec_version: u32, source: [:0]const u8, path: []const u8) !T {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     // check .spec first, so a file from an older or newer ii gets a clear error
     // instead of a field error. if this fails, the full parse below reports why.
@@ -678,7 +848,12 @@ fn parseFile(ctx: *Context, comptime T: type, source: [:0]const u8, path: []cons
             ctx.reporter.EXIT_WITH_REPORT(1);
         }
         if (head.spec < spec_version) {
-            try ctx.reporter.pushError("{s}: .spec = {d} is not supported, this ii reads .spec = {d}", .{ path, head.spec, spec_version });
+            if (T == ConfigFile and head.spec == 1) {
+                // The one change from spec 1, so say exactly what to do.
+                try ctx.reporter.pushError("{s}: .spec = 1 is from an older ii: ii no longer makes dev builds, remove .dev from every target and set .spec = {d}", .{ path, spec_version });
+            } else {
+                try ctx.reporter.pushError("{s}: .spec = {d} is not supported, this ii reads .spec = {d}", .{ path, head.spec, spec_version });
+            }
             ctx.reporter.EXIT_WITH_REPORT(1);
         }
     } else |err| switch (err) {
@@ -758,14 +933,6 @@ fn runCapture(ctx: *Context, argv: []const []const u8) !?[]const u8 {
     };
 }
 
-fn variantArgs(target: Target, kind: VariantKind) []const []const u8 {
-    return switch (kind) {
-        .dev => target.config.dev,
-        .release => target.config.release,
-    };
-}
-
-/// where the build leaves the binary, relative to the project root unless absolute
 /// the binary a cargo build made, from its --message-format=json output: the
 /// only executable, or the one named like the target
 fn rustExecutable(ctx: *Context, target: Target, stdout: []const u8) ![]const u8 {
@@ -790,12 +957,11 @@ fn rustExecutable(ctx: *Context, target: Target, stdout: []const u8) ![]const u8
         if (std.mem.eql(u8, name, target.name)) return path;
     }
     if (paths.items.len == 0) {
-        return fail(ctx, "{s}: cargo built no executable (is .{s} a `build`?)", .{ target.name, "dev or .release" });
+        return fail(ctx, "{s}: cargo built no executable (is .release a `build`?)", .{target.name});
     }
     return fail(ctx, "{s}: cargo built {d} executables and none is named {s}, add `--bin <bin>` to the args", .{ target.name, paths.items.len, target.name });
 }
 
-/// value of `-x value`, `--xx value`, or `--xx=value` in args
 /// zig args that set the install prefix: -p, --prefix, --prefix=...
 fn setsPrefix(args: []const []const u8) bool {
     for (args) |arg| {
@@ -804,56 +970,44 @@ fn setsPrefix(args: []const []const u8) bool {
     return false;
 }
 
-/// the II_* env a build or test step runs with
-/// version, desc, and date a build is stamped with
-const StampText = struct { version: []const u8, desc: []const u8, date: []const u8 };
-
-fn stampText(target: Target, kind: VariantKind, stamp: Stamp) StampText {
-    return switch (kind) {
-        .dev => .{
-            .version = if (target.release) |release| release.version else "0.0.0",
-            .desc = "dev",
-            .date = stamp.date,
-        },
-        .release => .{
-            .version = target.release.?.version,
-            .desc = target.release.?.desc,
-            .date = target.release.?.date,
-        },
-    };
-}
-
 /// the stamp as zig -D options, see "Setting up a zig build" in the help
-fn appendZigStamp(ctx: *Context, argv: *std.ArrayList([]const u8), target: Target, kind: VariantKind, stamp: Stamp) !void {
+fn appendZigStamp(ctx: *Context, argv: *std.ArrayList([]const u8), target: Target, stamp: Stamp) !void {
     const arena = ctx.arena;
-    const text = stampText(target, kind, stamp);
+    // Every build is of a release, so the target always has one.
+    const release = target.release.?;
     try argv.appendSlice(arena, &.{
         try util.fmt(arena, "-Dii-target={s}", .{target.name}),
-        try util.fmt(arena, "-Dii-version={s}", .{text.version}),
-        try util.fmt(arena, "-Dii-desc={s}", .{text.desc}),
-        try util.fmt(arena, "-Dii-date={s}", .{text.date}),
+        try util.fmt(arena, "-Dii-version={s}", .{release.version}),
+        try util.fmt(arena, "-Dii-desc={s}", .{release.desc}),
+        try util.fmt(arena, "-Dii-date={s}", .{release.date}),
         try util.fmt(arena, "-Dii-commit={s}", .{stamp.commit}),
         try util.fmt(arena, "-Dii-dirty={}", .{stamp.dirty}),
     });
+    // Only a build that makes .install artifacts needs to know where the bin
+    // goes (a desktop entry's Exec= line), so other build.zig files stay as they are.
+    if (!target.config.install.isEmpty()) {
+        try argv.append(arena, try util.fmt(arena, "-Dii-bin-dir={s}", .{ctx.bin_dir}));
+    }
 }
 
-fn buildEnv(ctx: *Context, target: Target, kind: VariantKind, stamp: Stamp) !std.process.Environ.Map {
+/// the II_* env a build or test step runs with
+fn buildEnv(ctx: *Context, target: Target, stamp: Stamp) !std.process.Environ.Map {
     var environ_map = try ctx.environ_map.clone(ctx.arena);
-    const text = stampText(target, kind, stamp);
-    try environ_map.put("II_VERSION", text.version);
-    try environ_map.put("II_DESC", text.desc);
-    try environ_map.put("II_DATE", text.date);
+    // Every build is of a release, so the target always has one.
+    const release = target.release.?;
+    try environ_map.put("II_VERSION", release.version);
+    try environ_map.put("II_DESC", release.desc);
+    try environ_map.put("II_DATE", release.date);
     try environ_map.put("II_COMMIT", stamp.commit);
     try environ_map.put("II_DIRTY", if (stamp.dirty) "1" else "0");
-    try environ_map.put("II_VARIANT", @tagName(kind));
     try environ_map.put("II_TARGET", target.name);
     return environ_map;
 }
 
 /// run one build or test command from the project root with the II_* env
 /// with `capture_stdout` the command's stdout is returned instead of shown
-fn runStep(ctx: *Context, project: Project, target: Target, kind: VariantKind, stamp: Stamp, label: []const u8, argv: []const []const u8, capture_stdout: bool) ![]const u8 {
-    var environ_map = try buildEnv(ctx, target, kind, stamp);
+fn runStep(ctx: *Context, project: Project, target: Target, stamp: Stamp, label: []const u8, argv: []const []const u8, capture_stdout: bool) ![]const u8 {
+    var environ_map = try buildEnv(ctx, target, stamp);
     if (project.cargo_target_dir) |dir| {
         if (environ_map.get("CARGO_TARGET_DIR") == null) try environ_map.put("CARGO_TARGET_DIR", dir);
     }
@@ -891,10 +1045,10 @@ fn runStep(ctx: *Context, project: Project, target: Target, kind: VariantKind, s
     return stdout;
 }
 
-/// run the target's build, returns the absolute path of the built binary
-fn buildTarget(ctx: *Context, project: Project, target: Target, kind: VariantKind, stamp: Stamp) ![]const u8 {
+/// run the target's release build, returns the absolute path of the built binary
+fn buildTarget(ctx: *Context, project: Project, target: Target, stamp: Stamp) ![]const u8 {
     const arena = ctx.arena;
-    const args = variantArgs(target, kind);
+    const args = target.config.release;
 
     var argv: std.ArrayList([]const u8) = .empty;
     switch (target.config.lang) {
@@ -905,21 +1059,20 @@ fn buildTarget(ctx: *Context, project: Project, target: Target, kind: VariantKin
     try argv.appendSlice(arena, args);
     // the release check build runs before the release commit exists
     const is_check = std.mem.eql(u8, stamp.commit, "pending");
-    const label = if (is_check) "release check" else @tagName(kind);
+    const label = if (is_check) "release check" else "release";
 
     // zig builds go to ii's own prefix, so zig-out is left alone and ii knows
-    // exactly where the binary is
-    const zig_prefix = try std.fs.path.join(arena, &.{
-        ctx.store_dir, "out", try util.fmt(arena, "{s}-{s}", .{ target.name, if (is_check) "check" else @tagName(kind) }),
-    });
+    // exactly where the binary is. It is deleted before every build, so the
+    // check build and the real build can share it and nothing stale survives.
+    const zig_prefix = try zigPrefix(ctx, target.name);
     if (target.config.lang == .zig) {
         Io.Dir.cwd().deleteTree(ctx.io, zig_prefix) catch {};
         try argv.appendSlice(arena, &.{ "-p", zig_prefix });
-        try appendZigStamp(ctx, &argv, target, kind, stamp);
+        try appendZigStamp(ctx, &argv, target, stamp);
     }
     // cargo says where the binary is, see rustExecutable
     if (target.config.lang == .rust) try argv.append(arena, "--message-format=json-render-diagnostics");
-    const stdout = try runStep(ctx, project, target, kind, stamp, label, argv.items, target.config.lang == .rust);
+    const stdout = try runStep(ctx, project, target, stamp, label, argv.items, target.config.lang == .rust);
 
     const out = switch (target.config.lang) {
         .zig => try std.fs.path.join(arena, &.{ zig_prefix, "bin", target.name }),
@@ -935,8 +1088,13 @@ fn buildTarget(ctx: *Context, project: Project, target: Target, kind: VariantKin
     return out_abs;
 }
 
+/// the prefix ii passes to `zig build -p` for a target
+fn zigPrefix(ctx: *Context, name: []const u8) ![]const u8 {
+    return std.fs.path.join(ctx.arena, &.{ ctx.store_dir, "out", name });
+}
+
 /// run the target's .test args, if any: `zig build <args>`, `cargo <args>`, or `<args>`
-fn testTarget(ctx: *Context, project: Project, target: Target, kind: VariantKind, stamp: Stamp) !void {
+fn testTarget(ctx: *Context, project: Project, target: Target, stamp: Stamp) !void {
     const test_args = target.config.@"test";
     if (test_args.len == 0) return;
     var argv: std.ArrayList([]const u8) = .empty;
@@ -946,8 +1104,8 @@ fn testTarget(ctx: *Context, project: Project, target: Target, kind: VariantKind
         .cmd => {},
     }
     try argv.appendSlice(ctx.arena, test_args);
-    if (target.config.lang == .zig) try appendZigStamp(ctx, &argv, target, kind, stamp);
-    _ = try runStep(ctx, project, target, kind, stamp, "test", argv.items, false);
+    if (target.config.lang == .zig) try appendZigStamp(ctx, &argv, target, stamp);
+    _ = try runStep(ctx, project, target, stamp, "test", argv.items, false);
 }
 
 /// argv as one line for display, quoting args with spaces
@@ -1008,124 +1166,321 @@ fn openStore(ctx: *Context) !Store {
     };
 }
 
-/// the name in the bin dir for a name given on the command line
-fn installName(ctx: *Context, name: []const u8) ![]const u8 {
-    return if (ctx.flag_dev) try util.fmt(ctx.arena, "{s}-dev", .{name}) else name;
-}
-
-fn installNameFor(ctx: *Context, target: Target, kind: VariantKind) ![]const u8 {
-    return if (kind == .dev) try util.fmt(ctx.arena, "{s}-dev", .{target.name}) else target.name;
+/// The store for a command that changes it: a store from an older ii is
+/// moved to today's layout first. Commands that only read use openStore.
+fn openStoreForWrite(ctx: *Context) !Store {
+    var store = try openStore(ctx);
+    store.migrate() catch |err| {
+        try ctx.reporter.pushError("could not update the store in {s} to this ii's layout: {t}", .{ ctx.store_dir, err });
+        ctx.reporter.EXIT_WITH_REPORT(1);
+    };
+    return store;
 }
 
 const Clobber = enum { none, trash, backup };
 
-/// what is at a bin path now
-const BinState = union(enum) {
+/// one thing a target installs: the bin, or an entry of its .install list
+const Planned = struct {
+    /// path under the zig prefix, null for the bin (the build says where that is)
+    from: ?[]const u8,
+    /// absolute destination
+    to: []const u8,
+};
+
+/// a built thing ready to go into the store
+const Built = struct {
+    /// absolute path of what the build made
+    source: []const u8,
+    install: Store.Install,
+};
+
+/// what is at a destination now
+const DestState = union(enum) {
     missing,
-    /// a build ii installed under this name
-    ours,
+    /// something ii installed under this name: its hash is in the history
+    ours: Io.File.Kind,
     /// anything else, only replaced with --trash or --backup
     foreign: Io.File.Kind,
 };
 
-fn binState(ctx: *Context, store: *Store, installed: ?Store.Installed, bin_path: []const u8) !BinState {
-    const stat = Io.Dir.cwd().statFile(ctx.io, bin_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .missing,
-        else => return fail(ctx, "could not stat {s}: {t}", .{ bin_path, err }),
-    };
-    if (stat.kind == .file) {
-        if (installed) |entry| {
-            const sha256 = store.hashFile(bin_path) catch |err|
-                return fail(ctx, "could not read {s}: {t}", .{ bin_path, err });
-            if (entry.knows(sha256)) return .ours;
+/// Everything `target` installs on this host, the bin first, with every
+/// destination resolved to an absolute path.
+fn planInstalls(ctx: *Context, target: Target) ![]const Planned {
+    const arena = ctx.arena;
+    const list = target.config.install.host();
+    const planned = try arena.alloc(Planned, 1 + list.len);
+    planned[0] = .{ .from = null, .to = try std.fs.path.join(arena, &.{ ctx.bin_dir, target.name }) };
+    for (list, planned[1..], 1..) |pair, *plan, index| {
+        // loadProject and tagConfig refuse a list that does not pass checkInstallConfig.
+        std.debug.assert(destinationProblem(pair[1]) == null);
+        const destination = splitDestination(pair[1]);
+        const template_dir = try templateDir(ctx, destination.template);
+        const to = try std.fs.path.join(arena, &.{ template_dir, destination.rest });
+        try checkParentInside(ctx, target.name, template_dir, to);
+        // Templates can resolve into each other (a bin dir inside the data
+        // dir), which the check on the template text can't see.
+        for (planned[0..index]) |earlier| {
+            if (pathsOverlap(earlier.to, to)) {
+                return fail(ctx, "{s}: .install destinations {s} and {s} overlap", .{ target.name, earlier.to, to });
+            }
         }
+        plan.* = .{ .from = pair[0], .to = to };
     }
-    return .{ .foreign = stat.kind };
+    return planned;
 }
 
-/// refuse a foreign file at `bin_path` unless --trash or --backup is set
-fn checkForeign(ctx: *Context, name: []const u8, bin_path: []const u8, state: BinState) !void {
+/// the absolute, real directory a destination template stands for on this host
+fn templateDir(ctx: *Context, template: Template) ![]const u8 {
+    const home = util.dirpath.home(ctx.environ_map);
+    const dir = switch (template) {
+        .bin => return ctx.bin_dir,
+        .app => try std.fs.path.join(ctx.arena, &.{ home, "Applications" }),
+        .data => if (builtin.os.tag == .macos)
+            try std.fs.path.join(ctx.arena, &.{ home, "Library", "Application Support" })
+        else
+            try util.dirpath.xdgDataHome(ctx.arena, ctx.environ_map),
+    };
+    const cwd = try std.process.currentPathAlloc(ctx.io, ctx.arena);
+    return realpathOrSelf(ctx, try std.fs.path.resolve(ctx.arena, &.{ cwd, dir }));
+}
+
+/// Refuse a destination whose existing parent directories lead out of the
+/// template dir through a symlink: ii only writes under directories it knows.
+fn checkParentInside(ctx: *Context, name: []const u8, template_dir: []const u8, to: []const u8) !void {
+    // The nearest ancestor that exists. A path has far fewer parts than the bound.
+    var ancestor = std.fs.path.dirname(to) orelse return;
+    var steps: usize = 0;
+    while (!pathExists(ctx, ancestor) and steps < std.fs.max_path_bytes) : (steps += 1) {
+        ancestor = std.fs.path.dirname(ancestor) orelse return;
+    }
+    const real = try realpathOrSelf(ctx, ancestor);
+    // Inside the template dir, or above it when the template dir does not exist yet.
+    if (isInsideOrEqual(real, template_dir) or isInsideOrEqual(template_dir, real)) return;
+    return fail(ctx, "{s}: {s}: its directory {s} is really {s}, outside {s} (a symlink?)", .{ name, to, ancestor, real, template_dir });
+}
+
+/// true when `path` is `dir` or below it
+fn isInsideOrEqual(path: []const u8, dir: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    return path.len == dir.len or path[dir.len] == '/' or (dir.len > 0 and dir[dir.len - 1] == '/');
+}
+
+fn destState(ctx: *Context, store: *Store, installed: ?Store.Installed, to: []const u8) !DestState {
+    // Never follow a symlink at the destination: the link itself is what is there.
+    const stat = Io.Dir.cwd().statFile(ctx.io, to, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return fail(ctx, "could not stat {s}: {t}", .{ to, err }),
+    };
+    const entry = installed orelse return .{ .foreign = stat.kind };
+    const sha256 = switch (stat.kind) {
+        .file => store.hashFile(to) catch |err|
+            return fail(ctx, "could not read {s}: {t}", .{ to, err }),
+        .directory => blk: {
+            var bad_path: []const u8 = "";
+            break :blk store.hashTree(to, &bad_path) catch |err| switch (err) {
+                // ii never installs such a tree, so it is not ours.
+                error.TreeNotPlain, error.TreeTooManyFiles, error.TreeTooDeep, error.TreeEmpty => return .{ .foreign = stat.kind },
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return fail(ctx, "could not read {s}: {t}", .{ to, err }),
+            };
+        },
+        else => return .{ .foreign = stat.kind },
+    };
+    return if (entry.knows(to, sha256)) .{ .ours = stat.kind } else .{ .foreign = stat.kind };
+}
+
+/// refuse something foreign at `to` unless --trash or --backup is set
+fn checkForeign(ctx: *Context, name: []const u8, to: []const u8, state: DestState, is_bin: bool) !void {
     switch (state) {
         .missing, .ours => {},
         .foreign => |kind| {
-            if (kind == .directory) return fail(ctx, "{s}: {s} is a directory, not replacing it", .{ name, bin_path });
+            // A directory where a bin goes is never a stale install, so it is not replaced even with a flag.
+            if (is_bin and kind == .directory) return fail(ctx, "{s}: {s} is a directory, not replacing it", .{ name, to });
             if (ctx.clobber() == .none) {
-                return fail(ctx, "{s}: {s} exists and ii did not install it there (use --trash or --backup)", .{ name, bin_path });
+                return fail(ctx, "{s}: {s} exists and ii did not install it there (use --trash or --backup)", .{ name, to });
             }
         },
     }
 }
 
+/// Refuse up front what would make installing to `tos` fail: a destination
+/// another name installed, or something ii did not install. Reports every
+/// problem, not just the first. `tos[0]` is the bin.
+fn checkDestinations(ctx: *Context, store: *Store, name: []const u8, tos: []const []const u8) !void {
+    const installed: ?Store.Installed = if (store.get(name)) |entry| entry.* else null;
+    var failed = false;
+    for (tos, 0..) |to, index| {
+        if (store.otherOwner(name, to)) |owner| {
+            try ctx.reporter.pushError("{s}: {s} is installed by {s}, --undo it there first", .{ name, to, owner });
+            failed = true;
+            continue;
+        }
+        const state = destState(ctx, store, installed, to) catch |err| switch (err) {
+            error.Failed => {
+                failed = true;
+                continue;
+            },
+            else => return err,
+        };
+        checkForeign(ctx, name, to, state, index == 0) catch |err| switch (err) {
+            error.Failed => failed = true,
+            else => return err,
+        };
+    }
+    if (failed) return error.Failed;
+}
+
 /// refuse up front what would make the install fail: another repo's install,
-/// another bin dir, or a file ii did not install
-fn checkInstall(ctx: *Context, project: Project, store: *Store, target: Target, name: []const u8) !void {
-    const installed = store.get(name);
-    if (installed) |entry| {
+/// another bin dir, or a destination ii may not write
+fn checkInstall(ctx: *Context, project: Project, store: *Store, target: Target) !void {
+    const name = target.name;
+    if (store.get(name)) |entry| {
         if (entry.current()) |owner| {
             const same_owner = std.mem.eql(u8, owner.repo, project.root) and std.mem.eql(u8, owner.target, target.name);
             if (!same_owner and !ctx.flag_force) {
                 return fail(ctx, "{s}: already installed by target {s} in {s} (use --force to replace it)", .{ name, owner.target, owner.repo });
             }
-        }
-        if (!std.mem.eql(u8, entry.bin_dir, ctx.bin_dir)) {
-            return fail(ctx, "{s}: installed in {s}, not {s} (--undo it there until it is gone first)", .{ name, entry.bin_dir, ctx.bin_dir });
+            const bin_dir = std.fs.path.dirname(owner.installs[0].to) orelse "";
+            if (!std.mem.eql(u8, bin_dir, ctx.bin_dir)) {
+                return fail(ctx, "{s}: installed in {s}, not {s} (--undo it there until it is gone first)", .{ name, bin_dir, ctx.bin_dir });
+            }
         }
     }
-    const bin_path = try std.fs.path.join(ctx.arena, &.{ ctx.bin_dir, name });
-    const state = try binState(ctx, store, if (installed) |entry| entry.* else null, bin_path);
-    try checkForeign(ctx, name, bin_path, state);
+    const planned = try planInstalls(ctx, target);
+    try checkDestinations(ctx, store, name, try plannedDestinations(ctx.arena, planned));
 }
 
-/// trash or back up a file ii did not install
-fn clobberFile(ctx: *Context, name: []const u8, bin_path: []const u8, kind: Io.File.Kind) !void {
+fn plannedDestinations(arena: Allocator, planned: []const Planned) ![]const []const u8 {
+    const tos = try arena.alloc([]const u8, planned.len);
+    for (planned, tos) |plan, *to| to.* = plan.to;
+    return tos;
+}
+
+fn buildDestinations(arena: Allocator, build: Store.Build) ![]const []const u8 {
+    const tos = try arena.alloc([]const u8, build.installs.len);
+    for (build.installs, tos) |install, *to| to.* = install.to;
+    return tos;
+}
+
+/// trash or back up something ii did not install
+fn clobberPath(ctx: *Context, name: []const u8, path: []const u8, kind: Io.File.Kind) !void {
     const work_dir = util.WorkDir.cwd(ctx.io, ctx.environ_map);
     switch (ctx.clobber()) {
-        .none => return fail(ctx, "{s}: {s} exists and ii did not install it there (use --trash or --backup)", .{ name, bin_path }),
+        .none => return fail(ctx, "{s}: {s} exists and ii did not install it there (use --trash or --backup)", .{ name, path }),
         .trash => {
-            const trash_path = work_dir.trash(ctx.arena, bin_path, kind) catch |err|
-                return fail(ctx, "{s}: could not trash {s}: {t}", .{ name, bin_path, err });
-            try ctx.reporter.pushWarning("trashed {s}: $trash/{s}", .{ bin_path, std.fs.path.basename(trash_path) });
+            const trash_path = work_dir.trash(ctx.arena, path, kind) catch |err|
+                return fail(ctx, "{s}: could not trash {s}: {t}", .{ name, path, err });
+            try ctx.reporter.pushWarning("trashed {s}: $trash/{s}", .{ path, std.fs.path.basename(trash_path) });
         },
         .backup => {
-            const backup_path = try util.fmt(ctx.arena, "{s}.backup~", .{bin_path});
+            const backup_path = try util.fmt(ctx.arena, "{s}.backup~", .{path});
             if (try work_dir.statNoFollow(backup_path)) |backup_stat| {
                 const trash_path = work_dir.trash(ctx.arena, backup_path, backup_stat.kind) catch |err|
                     return fail(ctx, "{s}: could not trash {s}: {t}", .{ name, backup_path, err });
                 try ctx.reporter.pushWarning("trashed {s}: $trash/{s}", .{ backup_path, std.fs.path.basename(trash_path) });
             }
-            work_dir.move(bin_path, backup_path) catch |err|
-                return fail(ctx, "{s}: could not move {s} to {s}: {t}", .{ name, bin_path, backup_path, err });
+            work_dir.move(path, backup_path) catch |err|
+                return fail(ctx, "{s}: could not move {s} to {s}: {t}", .{ name, path, backup_path, err });
             try ctx.reporter.pushWarning("backup: {s}", .{backup_path});
         },
     }
 }
 
-/// build the target and keep a copy in the store. touches nothing outside the store.
-fn buildIntoStore(ctx: *Context, project: Project, store: *Store, target: Target, kind: VariantKind, name: []const u8, stamp: Stamp) !Store.Build {
+/// Check and hash everything the build made for `target`: the bin at
+/// `bin_abs`, then each .install source under the zig prefix. A missing
+/// source, a symlink, or a tree over the limits is an error, so a build that
+/// did not make what ii.zon lists never becomes a release.
+fn hashSources(ctx: *Context, store: *Store, target: Target, bin_abs: []const u8) ![]const Built {
     const arena = ctx.arena;
-    const out_abs = try buildTarget(ctx, project, target, kind, stamp);
-    const sha256 = store.hashFile(out_abs) catch |err|
-        return fail(ctx, "{s}: could not read {s}: {t}", .{ name, out_abs, err });
-    const release: Release = if (kind == .release) target.release.? else .{
-        .name = target.name,
-        .version = if (target.release) |r| r.version else "0.0.0",
-        .desc = "dev",
-        .date = stamp.date,
-    };
-    // the id holds the hash, so a build that is already stored is the same file
-    const id = switch (kind) {
-        .release => try util.fmt(arena, "{s}-{s}", .{ release.version, sha256[0..12] }),
-        .dev => try util.fmt(arena, "dev-{s}", .{sha256[0..12]}),
-    };
-    const build_path = try store.buildPath(name, id);
-    if (!pathExists(ctx, build_path)) {
-        store.copyAtomic(out_abs, build_path) catch |err|
-            return fail(ctx, "{s}: could not copy {s} into the store: {t}", .{ name, out_abs, err });
+    const name = target.name;
+    const planned = try planInstalls(ctx, target);
+    const built = try arena.alloc(Built, planned.len);
+    built[0] = .{ .source = bin_abs, .install = .{
+        .to = planned[0].to,
+        .kind = .file,
+        .sha256 = store.hashFile(bin_abs) catch |err|
+            return fail(ctx, "{s}: could not read {s}: {t}", .{ name, bin_abs, err }),
+    } };
+    const prefix = try zigPrefix(ctx, name);
+    for (planned[1..], built[1..]) |plan, *item| {
+        const from = plan.from.?;
+        const source = try std.fs.path.join(arena, &.{ prefix, from });
+        const stat = Io.Dir.cwd().statFile(ctx.io, source, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return fail(ctx, "{s}: the build did not make {s}, which .install lists (looked in {s})", .{ name, from, prefix }),
+            else => return fail(ctx, "{s}: could not stat {s}: {t}", .{ name, source, err }),
+        };
+        switch (stat.kind) {
+            .file => item.* = .{ .source = source, .install = .{
+                .to = plan.to,
+                .kind = .file,
+                .sha256 = store.hashFile(source) catch |err|
+                    return fail(ctx, "{s}: could not read {s}: {t}", .{ name, source, err }),
+            } },
+            .directory => {
+                var bad_path: []const u8 = "";
+                const sha256 = store.hashTree(source, &bad_path) catch |err|
+                    return treeFail(ctx, name, source, bad_path, err);
+                item.* = .{ .source = source, .install = .{ .to = plan.to, .kind = .dir, .sha256 = sha256 } };
+            },
+            else => return fail(ctx, "{s}: {s} is a {t}, .install takes regular files and directories", .{ name, source, stat.kind }),
+        }
     }
+    return built;
+}
+
+/// report why the tree at `path` can't be installed, returns error.Failed
+fn treeFail(ctx: *Context, name: []const u8, path: []const u8, bad_path: []const u8, err: anyerror) (Failed || Allocator.Error) {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TreeNotPlain => fail(ctx, "{s}: {s}/{s} is not a regular file or directory (a symlink?), ii only installs plain files", .{ name, path, bad_path }),
+        error.TreeTooManyFiles => fail(ctx, "{s}: {s} holds more than {d} files", .{ name, path, Store.TREE_FILES_MAX }),
+        error.TreeTooDeep => fail(ctx, "{s}: {s}/{s} is more than {d} directories deep", .{ name, path, bad_path, Store.TREE_DEPTH_MAX }),
+        error.TreeEmpty => fail(ctx, "{s}: {s} holds no files", .{ name, path }),
+        else => fail(ctx, "{s}: could not read {s}: {t}", .{ name, path, err }),
+    };
+}
+
+/// build the target and keep a copy of everything it installs in the store.
+/// touches nothing outside the store.
+fn buildIntoStore(ctx: *Context, project: Project, store: *Store, target: Target, stamp: Stamp) !Store.Build {
+    const arena = ctx.arena;
+    const name = target.name;
+    const bin_abs = try buildTarget(ctx, project, target, stamp);
+    const built = try hashSources(ctx, store, target, bin_abs);
+    const release = target.release.?;
+
+    // The id holds the hash, so a build that is already stored is the same
+    // content. With only the bin it is the bin's hash, as it always was.
+    const hash = if (built.len == 1) built[0].install.sha256 else blk: {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (built) |item| {
+            hasher.update(item.install.sha256);
+            hasher.update("\n");
+        }
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        break :blk try arena.dupe(u8, &hex);
+    };
+    const id = try util.fmt(arena, "{s}-{s}", .{ release.version, hash[0..12] });
+
+    const build_dir = try store.buildDir(name, id);
+    if (!pathExists(ctx, build_dir)) {
+        // Fill a temp dir and rename it, so a half-copied build is never taken for a stored one.
+        const stage_dir = try util.fmt(arena, "{s}.ii-tmp", .{build_dir});
+        storeBuilt(ctx, store, built, stage_dir, build_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                Io.Dir.cwd().deleteTree(ctx.io, stage_dir) catch {};
+                return fail(ctx, "{s}: could not copy the build into the store ({s}): {t}", .{ name, build_dir, err });
+            },
+        };
+    }
+
+    const installs = try arena.alloc(Store.Install, built.len);
+    for (built, installs) |item, *install| install.* = item.install;
     return .{
         .id = id,
-        .sha256 = sha256,
-        .variant = @tagName(kind),
         .target = target.name,
         .repo = project.root,
         .version = release.version,
@@ -1133,49 +1488,181 @@ fn buildIntoStore(ctx: *Context, project: Project, store: *Store, target: Target
         .date = release.date,
         .commit = stamp.commit,
         .dirty = stamp.dirty,
+        .installs = installs,
     };
 }
 
-/// copy a stored build to <bin dir>/<name> and record it in installed.zon
-fn installBuild(ctx: *Context, store: *Store, name: []const u8, build: Store.Build) !void {
-    const arena = ctx.arena;
-    const bin_path = try std.fs.path.join(arena, &.{ ctx.bin_dir, name });
-    const previous: ?Store.Installed = if (store.get(name)) |entry| entry.* else null;
-
-    const state = try binState(ctx, store, previous, bin_path);
-    try checkForeign(ctx, name, bin_path, state);
-
-    // record the install before touching the bin dir: if the record can't be
-    // saved nothing has changed, and a recorded build is always one ii knows
-    var history: std.ArrayList(Store.Build) = .empty;
-    if (previous) |entry| try history.appendSlice(arena, entry.history);
-    const same_as_current = history.items.len > 0 and std.mem.eql(u8, history.items[history.items.len - 1].id, build.id);
-    if (!same_as_current) try history.append(arena, build);
-    const kept = history.items[history.items.len -| Store.keep_builds..];
-    try store.put(.{ .name = name, .bin_dir = ctx.bin_dir, .history = kept });
-    try saveStore(ctx, store);
-
-    install: {
-        switch (state) {
-            .foreign => |kind| clobberFile(ctx, name, bin_path, kind) catch |err| switch (err) {
-                error.Failed => break :install,
-                else => return err,
+/// copy each built thing to `<stage_dir>/<index>`, then rename the dir to `build_dir`
+fn storeBuilt(ctx: *Context, store: *Store, built: []const Built, stage_dir: []const u8, build_dir: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    try cwd.deleteTree(ctx.io, stage_dir);
+    try cwd.createDirPath(ctx.io, stage_dir);
+    for (built, 0..) |item, index| {
+        const stored = try std.fs.path.join(ctx.arena, &.{ stage_dir, try util.fmt(ctx.arena, "{d}", .{index}) });
+        switch (item.install.kind) {
+            .file => try Io.Dir.copyFile(cwd, item.source, cwd, stored, ctx.io, .{}),
+            .dir => {
+                var bad_path: []const u8 = "";
+                try store.copyTree(item.source, stored, &bad_path);
             },
-            .missing, .ours => {},
         }
-        store.copyAtomic(try store.buildPath(name, build.id), bin_path) catch |err| {
-            try ctx.reporter.pushError("{s}: could not install {s}: {t}", .{ name, bin_path, err });
-            break :install;
+    }
+    try cwd.rename(stage_dir, cwd, build_dir, ctx.io);
+}
+
+/// Put install number `index` of a stored build at its destination, replacing
+/// what is there: ours is replaced, foreign is trashed or backed up first.
+/// `known` is the name's record, which decides what counts as ours.
+fn placeInstall(ctx: *Context, store: *Store, name: []const u8, build: Store.Build, index: usize, known: Store.Installed) !void {
+    const cwd = Io.Dir.cwd();
+    const install = build.installs[index];
+    const to = install.to;
+    const stored = try store.installPath(name, build.id, index);
+    if (!pathExists(ctx, stored)) {
+        return fail(ctx, "{s}: {s} is missing from the store, not touching {s}", .{ name, stored, to });
+    }
+    const state = try destState(ctx, store, known, to);
+    switch (state) {
+        .foreign => |kind| try clobberPath(ctx, name, to, kind),
+        .missing => {},
+        // A rename can't put a file over a directory or the other way round,
+        // so when the kind changed our old one goes first.
+        .ours => |kind| {
+            const same_kind = (kind == .directory) == (install.kind == .dir);
+            if (!same_kind) cwd.deleteTree(ctx.io, to) catch |err|
+                return fail(ctx, "{s}: could not remove {s}: {t}", .{ name, to, err });
+        },
+    }
+    switch (install.kind) {
+        .file => store.copyAtomic(stored, to) catch |err|
+            return fail(ctx, "{s}: could not install {s}: {t}", .{ name, to, err }),
+        .dir => {
+            // A parked old directory from an interrupted run is only deleted when it is ours.
+            const old_path = try store.besidePath(to, ".ii-old");
+            if (pathExists(ctx, old_path)) {
+                var old_bad_path: []const u8 = "";
+                const old_sha256: ?[]const u8 = store.hashTree(old_path, &old_bad_path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (old_sha256 == null or !known.knows(to, old_sha256.?)) {
+                    return fail(ctx, "{s}: {s} is left over from an interrupted install and is not something ii installed, move it away first", .{ name, old_path });
+                }
+                cwd.deleteTree(ctx.io, old_path) catch |err|
+                    return fail(ctx, "{s}: could not remove {s}: {t}", .{ name, old_path, err });
+            }
+            var bad_path: []const u8 = "";
+            store.replaceTree(stored, to, &bad_path) catch |err|
+                return fail(ctx, "{s}: could not install {s}: {t}", .{ name, to, err });
+        },
+    }
+}
+
+/// The install could not be completed and could not be fully put back. The
+/// record has to keep the new build, so everything on disk is still ii's.
+const RollbackFailed = error{RollbackFailed};
+
+/// Make what is on disk match `new`: place each of its installs, then remove
+/// destinations that builds of this name used and `new` does not. `from` is
+/// the build that was on disk. If placing fails, what was already replaced is
+/// put back from `from` (error.Failed), and when that fails too the result is
+/// error.RollbackFailed. Used by install and by undo.
+fn applyBuild(ctx: *Context, store: *Store, name: []const u8, new: Store.Build, from: ?Store.Build, known: Store.Installed) !void {
+    var placed: usize = 0;
+    for (new.installs, 0..) |_, index| {
+        placeInstall(ctx, store, name, new, index, known) catch |err| switch (err) {
+            error.Failed => break,
+            else => return err,
         };
-        try pruneBuilds(ctx, store, name);
-        if (!ctx.flag_silent) util.log("{s} ({s}): installed {s} > {s}", .{ build.target, build.variant, bin_path, build.id });
-        return;
+        placed = index + 1;
     }
 
-    // the bin dir did not change, so put the record back
-    if (previous) |entry| try store.put(entry) else store.remove(name);
-    saveStore(ctx, store) catch {};
-    return error.Failed;
+    if (placed < new.installs.len) {
+        var restored = true;
+        for (new.installs[0..placed]) |install| {
+            const old_index = if (from) |old| old.indexOf(install.to) else null;
+            if (old_index) |index| {
+                placeInstall(ctx, store, name, from.?, index, known) catch |err| switch (err) {
+                    error.Failed => restored = false,
+                    else => return err,
+                };
+            } else {
+                // The run created this one, so it goes away again.
+                Io.Dir.cwd().deleteTree(ctx.io, install.to) catch |err| {
+                    try ctx.reporter.pushError("{s}: could not remove {s}: {t}", .{ name, install.to, err });
+                    restored = false;
+                };
+            }
+        }
+        if (restored) return error.Failed;
+        try ctx.reporter.pushError("{s}: the install failed and could not be fully put back, {s} is recorded as installed so ii still knows these files; run the same command or --undo again", .{ name, new.id });
+        return error.RollbackFailed;
+    }
+
+    // Dropped destinations: looked up in the whole history, so one left behind
+    // by an interrupted run is still cleaned up by the next.
+    for (known.history) |build| {
+        for (build.installs) |install| {
+            if (new.indexOf(install.to) != null) continue;
+            const state = destState(ctx, store, known, install.to) catch |err| switch (err) {
+                // Reported already, the install itself is complete.
+                error.Failed => continue,
+                else => return err,
+            };
+            switch (state) {
+                .missing => {},
+                .ours => Io.Dir.cwd().deleteTree(ctx.io, install.to) catch |err| {
+                    try ctx.reporter.pushWarning("{s}: could not remove {s}, which is no longer installed: {t}", .{ name, install.to, err });
+                },
+                .foreign => {
+                    // Only worth a word for what was on disk until now, not for every older build.
+                    const was_current = if (from) |old| old.indexOf(install.to) != null else false;
+                    if (was_current) try ctx.reporter.pushWarning("{s}: {s} is no longer installed but was changed outside ii, left in place", .{ name, install.to });
+                },
+            }
+        }
+    }
+}
+
+/// copy a stored build to its destinations and record it in installed.zon
+fn installBuild(ctx: *Context, store: *Store, name: []const u8, build: Store.Build) !void {
+    const arena = ctx.arena;
+    const previous: ?Store.Installed = if (store.get(name)) |entry| entry.* else null;
+
+    // Look again right before writing: the build took a while, and with
+    // --install the list came from the tag, not from what was checked up front.
+    try checkDestinations(ctx, store, name, try buildDestinations(arena, build));
+
+    // record the install before touching any destination: if the record can't
+    // be saved nothing has changed, and from here on both the old and the new
+    // content are ones ii knows, whatever happens
+    var history: std.ArrayList(Store.Build) = .empty;
+    if (previous) |entry| try history.appendSlice(arena, entry.history);
+    const from: ?Store.Build = if (history.items.len > 0) history.items[history.items.len - 1] else null;
+    const same_as_current = if (from) |current| std.mem.eql(u8, current.id, build.id) and current.sameDestinations(build) else false;
+    if (!same_as_current) try history.append(arena, build);
+    try store.put(.{ .name = name, .history = history.items });
+    try saveStore(ctx, store);
+
+    applyBuild(ctx, store, name, build, from, store.get(name).?.*) catch |err| switch (err) {
+        error.Failed => {
+            // every destination is as it was, so put the record back
+            if (previous) |entry| try store.put(entry) else store.remove(name);
+            saveStore(ctx, store) catch {};
+            return error.Failed;
+        },
+        error.RollbackFailed => return error.Failed,
+        else => return err,
+    };
+
+    // Only now drop old builds: until here a rollback might have needed them.
+    const entry = store.get(name).?;
+    entry.history = entry.history[entry.history.len -| Store.keep_builds..];
+    try saveStore(ctx, store);
+    try pruneBuilds(ctx, store, name);
+    if (!ctx.flag_silent) {
+        for (build.installs) |install| util.log("{s} (release): installed {s} > {s}", .{ build.target, install.to, build.id });
+    }
 }
 
 /// install the release recorded in ii.re.zon, built from its tag in a
@@ -1191,12 +1678,15 @@ fn installRelease(ctx: *Context, project: Project, store: *Store, target: Target
         return fail(ctx, "{s}: no tag {s} for release {s} in {s}", .{ name, tag, release.version, release_file_name });
 
     if (store.get(name)) |installed| {
+        // A stored build is only the same install when it goes to the same
+        // places: its artifacts may hold paths from where it was built for.
+        const planned = try planInstalls(ctx, target);
         for (installed.history) |build| {
-            const same = std.mem.eql(u8, build.variant, "release") and
-                std.mem.eql(u8, build.version, release.version) and
+            const same = std.mem.eql(u8, build.version, release.version) and
                 std.mem.eql(u8, build.commit, commit) and
-                std.mem.eql(u8, build.repo, project.root);
-            if (same and pathExists(ctx, try store.buildPath(name, build.id))) {
+                std.mem.eql(u8, build.repo, project.root) and
+                sameAsPlanned(build, planned);
+            if (same and pathExists(ctx, try store.buildDir(name, build.id))) {
                 if (!ctx.flag_silent) util.log("{s} (release): {s} is already in the store", .{ name, build.id });
                 return installBuild(ctx, store, name, build);
             }
@@ -1223,23 +1713,68 @@ fn installRelease(ctx: *Context, project: Project, store: *Store, target: Target
     // build the way the tag says to, if its ii.zon can be read
     var tagged = target;
     if (try tagConfig(ctx, at_tag.root, name)) |config| {
+        // The tag's file did not go through loadProject, so its list is checked here.
+        const tag_path = try util.fmt(arena, "{s} at {s}", .{ config_file_name, tag });
+        if (!try checkInstallConfig(ctx, tag_path, config)) return error.Failed;
         tagged.config = config;
     } else if (!ctx.flag_silent) {
         util.log("{s}: the {s} at {s} can't be read, building with the current one", .{ name, config_file_name, tag });
     }
 
     const stamp: Stamp = .{ .commit = commit, .dirty = false, .date = release.date };
-    var build = try buildIntoStore(ctx, at_tag, store, tagged, .release, name, stamp);
+    var build = try buildIntoStore(ctx, at_tag, store, tagged, stamp);
     build.repo = project.root;
     try installBuild(ctx, store, name, build);
 }
 
+fn sameAsPlanned(build: Store.Build, planned: []const Planned) bool {
+    if (build.installs.len != planned.len) return false;
+    for (build.installs, planned) |install, plan| {
+        if (!std.mem.eql(u8, install.to, plan.to)) return false;
+    }
+    return true;
+}
+
 /// the target's config in the ii.zon in `root`, or null when that file is
-/// missing, broken, another .spec, or has no such target
+/// missing, broken, another .spec, or has no such target. A release tag may
+/// hold a spec 1 file, which is read with its own shape.
 fn tagConfig(ctx: *Context, root: []const u8, name: []const u8) !?TargetConfig {
     const path = try std.fs.path.join(ctx.arena, &.{ root, config_file_name });
     const source = Io.Dir.cwd().readFileAllocOptions(ctx.io, path, ctx.arena, .limited(MAX_CONFIG_BYTES), .of(u8), 0) catch return null;
     var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const head = std.zon.parse.fromSlice(struct { spec: u32 }, .{
+        .gpa = ctx.gpa,
+        .arena = ctx.arena,
+        .source = source,
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => return null,
+    };
+    if (head.spec == 1) {
+        const file = std.zon.parse.fromSlice(ConfigFileV1, .{
+            .gpa = ctx.gpa,
+            .arena = ctx.arena,
+            .source = source,
+            .diagnostics = &diagnostics,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseZon => return null,
+        };
+        for (file.targets) |config| {
+            if (!std.mem.eql(u8, config.name, name)) continue;
+            return .{
+                .name = config.name,
+                .lang = config.lang,
+                .release = config.release,
+                .@"test" = config.@"test",
+                .out = config.out,
+            };
+        }
+        return null;
+    }
+    if (head.spec != config_spec_version) return null;
     const file = std.zon.parse.fromSlice(ConfigFile, .{
         .gpa = ctx.gpa,
         .arena = ctx.arena,
@@ -1249,7 +1784,6 @@ fn tagConfig(ctx: *Context, root: []const u8, name: []const u8) !?TargetConfig {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => return null,
     };
-    if (file.spec != spec_version) return null;
     for (file.targets) |config| {
         if (std.mem.eql(u8, config.name, name)) return config;
     }
@@ -1261,12 +1795,6 @@ fn removeWorktree(ctx: *Context, root: []const u8, worktree: []const u8) void {
     _ = runCapture(ctx, &.{ "git", "-C", root, "worktree", "remove", "--force", worktree }) catch {};
     Io.Dir.cwd().deleteTree(ctx.io, worktree) catch {};
     _ = runCapture(ctx, &.{ "git", "-C", root, "worktree", "prune" }) catch {};
-}
-
-fn installDev(ctx: *Context, project: Project, store: *Store, target: Target, stamp: Stamp) !void {
-    const name = try installNameFor(ctx, target, .dev);
-    const build = try buildIntoStore(ctx, project, store, target, .dev, name, stamp);
-    try installBuild(ctx, store, name, build);
 }
 
 /// delete stored builds no longer in the history. a failure is only a warning
@@ -1290,7 +1818,6 @@ fn undoInstall(ctx: *Context, store: *Store, name: []const u8) !void {
         util.log("{s}: nothing to undo", .{name});
         return;
     };
-    const bin_path = try std.fs.path.join(ctx.arena, &.{ installed.bin_dir, name });
     const history = installed.history;
     if (history.len == 0) {
         store.remove(name);
@@ -1299,46 +1826,76 @@ fn undoInstall(ctx: *Context, store: *Store, name: []const u8) !void {
         return;
     }
 
-    const state = try binState(ctx, store, installed.*, bin_path);
-    try checkForeign(ctx, name, bin_path, state);
-
     const current = history[history.len - 1];
     const remaining = history[0 .. history.len - 1];
+    const previous: ?Store.Build = if (remaining.len > 0) remaining[remaining.len - 1] else null;
+    const bin_path = current.installs[0].to;
 
-    if (remaining.len == 0) {
-        switch (state) {
-            .foreign => |kind| try clobberFile(ctx, name, bin_path, kind),
-            .ours => Io.Dir.cwd().deleteFile(ctx.io, bin_path) catch |err|
-                return fail(ctx, "{s}: could not remove {s}: {t}", .{ name, bin_path, err }),
-            .missing => {},
+    // Undo goes by the recorded paths, whatever --bin-dir says now. Refuse up
+    // front, before anything is touched, what ii may not replace.
+    var tos: std.ArrayList([]const u8) = .empty;
+    try tos.appendSlice(ctx.arena, try buildDestinations(ctx.arena, current));
+    if (previous) |build| {
+        for (build.installs) |install| {
+            if (current.indexOf(install.to) == null) try tos.append(ctx.arena, install.to);
+        }
+    }
+    var failed = false;
+    for (tos.items) |to| {
+        const state = destState(ctx, store, installed.*, to) catch |err| switch (err) {
+            error.Failed => {
+                failed = true;
+                continue;
+            },
+            else => return err,
+        };
+        checkForeign(ctx, name, to, state, std.mem.eql(u8, to, bin_path)) catch |err| switch (err) {
+            error.Failed => failed = true,
+            else => return err,
+        };
+    }
+    if (failed) return error.Failed;
+
+    const target_build = previous orelse {
+        // the oldest install: remove everything it put there
+        for (current.installs) |install| {
+            switch (try destState(ctx, store, installed.*, install.to)) {
+                .foreign => |kind| try clobberPath(ctx, name, install.to, kind),
+                .ours => Io.Dir.cwd().deleteTree(ctx.io, install.to) catch |err|
+                    return fail(ctx, "{s}: could not remove {s}: {t}", .{ name, install.to, err }),
+                .missing => {},
+            }
         }
         store.remove(name);
         try saveStore(ctx, store);
         try pruneBuilds(ctx, store, name);
         if (!ctx.flag_silent) util.log("{s}: removed {s} ({s} was the oldest install)", .{ name, bin_path, current.id });
         return;
-    }
+    };
 
-    const previous = remaining[remaining.len - 1];
-    const previous_path = try store.buildPath(name, previous.id);
-    if (!pathExists(ctx, previous_path)) {
-        return fail(ctx, "{s}: {s} is missing from the store, not touching {s}", .{ name, previous_path, bin_path });
+    // Make sure the whole previous build is there before touching anything.
+    for (target_build.installs, 0..) |_, index| {
+        const stored = try store.installPath(name, target_build.id, index);
+        if (!pathExists(ctx, stored)) {
+            return fail(ctx, "{s}: {s} is missing from the store, not touching {s}", .{ name, stored, bin_path });
+        }
     }
-    switch (state) {
-        .foreign => |kind| try clobberFile(ctx, name, bin_path, kind),
-        .missing, .ours => {},
-    }
-    store.copyAtomic(previous_path, bin_path) catch |err|
-        return fail(ctx, "{s}: could not install {s}: {t}", .{ name, bin_path, err });
+    applyBuild(ctx, store, name, target_build, current, installed.*) catch |err| switch (err) {
+        // The record was not changed: the current build is still the last entry.
+        error.Failed, error.RollbackFailed => return error.Failed,
+        else => return err,
+    };
     installed.history = remaining;
     try saveStore(ctx, store);
     try pruneBuilds(ctx, store, name);
-    if (!ctx.flag_silent) util.log("{s}: {s} > {s}", .{ name, current.id, previous.id });
+    if (!ctx.flag_silent) util.log("{s}: {s} > {s}", .{ name, current.id, target_build.id });
 }
 
 fn showHistory(ctx: *Context, store: *Store, name: []const u8) !void {
     const installed = store.get(name) orelse return fail(ctx, "{s}: not installed by ii", .{name});
-    util.log("{s} > {s}/{s}", .{ name, installed.bin_dir, name });
+    if (installed.current()) |current| {
+        for (current.installs) |install| util.log("{s} > {s}", .{ name, install.to });
+    }
 
     var id_width: usize = 0;
     for (installed.history) |build| id_width = @max(id_width, build.id.len);
@@ -1382,6 +1939,9 @@ fn listInstalled(store: *Store) void {
             padding(id_width, current_id.len),
             repo,
         });
+        // The bin is the name itself, so only what else the build installed is listed.
+        const installs: []const Store.Install = if (entry.current()) |build| build.installs[1..] else &.{};
+        for (installs) |install| util.log("  {s}  > {s}", .{ padding(name_width, 0), install.to });
     }
 }
 
@@ -1427,9 +1987,9 @@ fn releaseTargets(ctx: *Context, project: Project, targets: []const *const Targe
     }
 
     // check installs can go ahead before anything is committed
-    var store = try openStore(ctx);
+    var store = try openStoreForWrite(ctx);
     for (targets) |target| {
-        checkInstall(ctx, project, &store, target.*, target.name) catch |err| switch (err) {
+        checkInstall(ctx, project, &store, target.*) catch |err| switch (err) {
             error.Failed => {},
             else => return err,
         };
@@ -1478,8 +2038,10 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
     // 1. check the build and tests before committing anything
     if (!ctx.flag_no_check) {
         const check_stamp: Stamp = .{ .commit = "pending", .dirty = false, .date = date };
-        _ = try buildTarget(ctx, project, target, .release, check_stamp);
-        try testTarget(ctx, project, target, .release, check_stamp);
+        const check_bin = try buildTarget(ctx, project, target, check_stamp);
+        // Before anything is committed, make sure the build made what .install lists.
+        _ = try hashSources(ctx, store, target, check_bin);
+        try testTarget(ctx, project, target, check_stamp);
         const status = try runCapture(ctx, &.{ "git", "-C", project.root, "status", "--porcelain" }) orelse
             return fail(ctx, "{s}: could not run git status after the check build, nothing was committed", .{target.name});
         if (status.len != 0) {
@@ -1494,7 +2056,7 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
     };
     try setRelease(arena, releases, release);
     var content: Io.Writer.Allocating = .init(arena);
-    try std.zon.stringify.serialize(ReleaseFile{ .spec = spec_version, .releases = releases.items }, .{}, &content.writer);
+    try std.zon.stringify.serialize(ReleaseFile{ .spec = release_spec_version, .releases = releases.items }, .{}, &content.writer);
     try content.writer.writeByte('\n');
     // validateFlags refuses --release without a non-empty --changelog.
     const body = try normalizeChangelog(arena, ctx.flag_changelog.?);
@@ -1533,7 +2095,7 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
 
     // 3. the real build, stamped with the release commit
     const stamp: Stamp = .{ .commit = commit, .dirty = false, .date = date };
-    const build = buildIntoStore(ctx, project, store, target, .release, target.name, stamp) catch |err| switch (err) {
+    const build = buildIntoStore(ctx, project, store, target, stamp) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .tagged),
         else => return err,
     };
@@ -1791,7 +2353,6 @@ const Context = struct {
     flag_silent: bool = false,
     flag_release: bool = false,
     flag_install: bool = false,
-    flag_dev: bool = false,
     flag_undo: bool = false,
     flag_history: bool = false,
     flag_list: bool = false,
@@ -1825,8 +2386,6 @@ const Context = struct {
         r,
         @"--install",
         i,
-        @"--dev",
-        d,
         @"--undo",
         u,
         @"--history",
@@ -1886,7 +2445,6 @@ const Context = struct {
                     .s, .@"--silent" => self.flag_silent = true,
                     .r, .@"--release" => self.flag_release = true,
                     .i, .@"--install" => self.flag_install = true,
-                    .d, .@"--dev" => self.flag_dev = true,
                     .u, .@"--undo" => self.flag_undo = true,
                     .@"--history" => self.flag_history = true,
                     .l, .@"--list" => self.flag_list = true,

@@ -1,40 +1,35 @@
 // targets for `ii`, see `ii --help`
 // each builds only its own exe (install-<name>) and runs only its own tests (test-<name>)
 .{
-    .spec = 1,
+    .spec = 2,
     .targets = .{
         .{
             .name = "trash",
             .lang = .zig,
-            .dev = .{"install-trash"},
             .release = .{ "install-trash", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-trash"},
         },
         .{
             .name = "copy",
             .lang = .zig,
-            .dev = .{"install-copy"},
             .release = .{ "install-copy", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-copy"},
         },
         .{
             .name = "move",
             .lang = .zig,
-            .dev = .{"install-move"},
             .release = .{ "install-move", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-move"},
         },
         .{
             .name = "repo-open",
             .lang = .zig,
-            .dev = .{"install-repo-open"},
             .release = .{ "install-repo-open", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-repo-open"},
         },
         .{
             .name = "ii",
             .lang = .zig,
-            .dev = .{"install-ii"},
             .release = .{ "install-ii", "-Doptimize=ReleaseSafe" },
             .@"test" = .{"test-ii"},
         },
