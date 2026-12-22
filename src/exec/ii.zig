@@ -358,6 +358,37 @@ fn pathsOverlap(a: []const u8, b: []const u8) bool {
 /// Check a target's .install list, every OS's list on any host, so a mistake
 /// in the other OS's list is found here and not on that machine. Pushes an
 /// error per problem and returns false when there was one.
+/// Per-.lang rules for a target. Pushes an error for each broken rule and
+/// returns false when any is broken. Shared by loadProject and the tag's ii.zon,
+/// since buildTarget relies on these (a .cmd without .out would panic).
+fn checkLangConfig(ctx: *Context, config_path: []const u8, config: TargetConfig) !bool {
+    const name = config.name;
+    var ok = true;
+    if (config.lang != .zig and config.release.len == 0) {
+        try ctx.reporter.pushError("{s}: target {s}: .lang = .{t} needs .release args", .{ config_path, name, config.lang });
+        ok = false;
+    }
+    if (config.lang == .zig) {
+        if (config.out != null) {
+            try ctx.reporter.pushError("{s}: target {s}: .lang = .zig takes no .out, ii builds into its own prefix", .{ config_path, name });
+            ok = false;
+        }
+        if (setsPrefix(config.release)) {
+            try ctx.reporter.pushError("{s}: target {s}: .release can't set -p/--prefix, ii sets it", .{ config_path, name });
+            ok = false;
+        }
+    }
+    if (config.lang == .rust and config.out != null) {
+        try ctx.reporter.pushError("{s}: target {s}: .lang = .rust takes no .out, ii asks cargo where the binary is", .{ config_path, name });
+        ok = false;
+    }
+    if (config.lang == .cmd and config.out == null) {
+        try ctx.reporter.pushError("{s}: target {s}: .lang = .cmd needs .out", .{ config_path, name });
+        ok = false;
+    }
+    return ok;
+}
+
 fn checkInstallConfig(ctx: *Context, config_path: []const u8, config: TargetConfig) !bool {
     if (config.install.isEmpty()) return true;
     const name = config.name;
@@ -773,23 +804,7 @@ fn loadProjectOptional(ctx: *Context) !?Project {
                 break;
             }
         }
-        if (config.lang != .zig and config.release.len == 0) {
-            try ctx.reporter.pushError("{s}: target {s}: .lang = .{t} needs .release args", .{ config_path, name, config.lang });
-        }
-        if (config.lang == .zig) {
-            if (config.out != null) {
-                try ctx.reporter.pushError("{s}: target {s}: .lang = .zig takes no .out, ii builds into its own prefix", .{ config_path, name });
-            }
-            if (setsPrefix(config.release)) {
-                try ctx.reporter.pushError("{s}: target {s}: .release can't set -p/--prefix, ii sets it", .{ config_path, name });
-            }
-        }
-        if (config.lang == .rust and config.out != null) {
-            try ctx.reporter.pushError("{s}: target {s}: .lang = .rust takes no .out, ii asks cargo where the binary is", .{ config_path, name });
-        }
-        if (config.lang == .cmd and config.out == null) {
-            try ctx.reporter.pushError("{s}: target {s}: .lang = .cmd needs .out", .{ config_path, name });
-        }
+        _ = try checkLangConfig(ctx, config_path, config);
         // Pushes its own errors, which stop the run below.
         _ = try checkInstallConfig(ctx, config_path, config);
 
@@ -1191,9 +1206,33 @@ fn openStore(ctx: *Context) !Store {
     };
 }
 
+/// Take an exclusive lock on `<store>/lock` before the store is loaded, held until
+/// the process exits (the OS drops it then, even after a crash). Without it two
+/// runs that load the store at once each save their own copy and one record is lost.
+fn lockStore(ctx: *Context) !void {
+    const cwd = Io.Dir.cwd();
+    cwd.createDirPath(ctx.io, ctx.store_dir) catch |err| {
+        try ctx.reporter.pushError("could not create the store dir {s}: {t}", .{ ctx.store_dir, err });
+        ctx.reporter.EXIT_WITH_REPORT(1);
+    };
+    const lock_path = try std.fs.path.join(ctx.arena, &.{ ctx.store_dir, "lock" });
+    // Intentionally never closed: closing would release the lock early.
+    _ = cwd.createFile(ctx.io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => {
+            try ctx.reporter.pushError("another ii is changing the store in {s}, try again when it is done", .{ctx.store_dir});
+            ctx.reporter.EXIT_WITH_REPORT(1);
+        },
+        else => {
+            try ctx.reporter.pushError("could not lock the store in {s}: {t}", .{ ctx.store_dir, err });
+            ctx.reporter.EXIT_WITH_REPORT(1);
+        },
+    };
+}
+
 /// The store for a command that changes it: a store from an older ii is
 /// moved to today's layout first. Commands that only read use openStore.
 fn openStoreForWrite(ctx: *Context) !Store {
+    try lockStore(ctx);
     var store = try openStore(ctx);
     store.migrate() catch |err| {
         try ctx.reporter.pushError("could not update the store in {s} to this ii's layout: {t}", .{ ctx.store_dir, err });
@@ -1622,6 +1661,19 @@ fn applyBuild(ctx: *Context, store: *Store, name: []const u8, new: Store.Build, 
                 };
             }
         }
+        // The failed install itself: when the kind changed, placeInstall removed our old
+        // copy before the copy failed, leaving the destination missing. Put the old one back.
+        const failed = new.installs[placed];
+        if (from) |old| {
+            if (old.indexOf(failed.to)) |index| {
+                if (!pathExists(ctx, failed.to)) {
+                    placeInstall(ctx, store, name, old, index, known) catch |err| switch (err) {
+                        error.Failed => restored = false,
+                        else => return err,
+                    };
+                }
+            }
+        }
         if (restored) return error.Failed;
         try ctx.reporter.pushError("{s}: the install failed and could not be fully put back, {s} is recorded as installed so ii still knows these files; run the same command or --undo again", .{ name, new.id });
         return error.RollbackFailed;
@@ -1743,6 +1795,7 @@ fn installRelease(ctx: *Context, project: Project, store: *Store, target: Target
     if (try tagConfig(ctx, at_tag.root, name)) |config| {
         // The tag's file did not go through loadProject, so its list is checked here.
         const tag_path = try util.fmt(arena, "{s} at {s}", .{ config_file_name, tag });
+        if (!try checkLangConfig(ctx, tag_path, config)) return error.Failed;
         if (!try checkInstallConfig(ctx, tag_path, config)) return error.Failed;
         tagged.config = config;
     } else if (!ctx.flag_silent) {

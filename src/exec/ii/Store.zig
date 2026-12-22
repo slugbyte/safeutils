@@ -493,8 +493,8 @@ pub fn copyAtomic(self: Store, src: []const u8, dest: []const u8) !void {
     const tmp_path = try self.besidePath(dest, ".ii-tmp");
     // A leftover from a crashed run may be a file or a half-copied tree.
     try Io.Dir.cwd().deleteTree(self.io, tmp_path);
-    try Io.Dir.copyFile(Io.Dir.cwd(), src, Io.Dir.cwd(), tmp_path, self.io, .{});
     errdefer Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+    try Io.Dir.copyFile(Io.Dir.cwd(), src, Io.Dir.cwd(), tmp_path, self.io, .{});
     try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), dest, self.io);
 }
 
@@ -526,12 +526,25 @@ pub fn replaceTree(self: Store, src: []const u8, dest: []const u8, bad_path: *[]
         cwd.rename(old_path, cwd, dest, self.io) catch {};
         return err;
     };
-    try cwd.deleteTree(self.io, old_path);
+    // The swap is done, so dest holds the new tree. Failing here would report an
+    // install that actually happened; a leftover .ii-old is cleaned up next run.
+    cwd.deleteTree(self.io, old_path) catch {};
 }
 
+/// Write through a temp file, sync it, then rename over `path`. Without the sync a
+/// crash after the rename can leave installed.zon empty, and it is the only record
+/// of what ii installed.
 fn writeFileAtomic(io: Io, path: []const u8, data: []const u8) !void {
     var tmp_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&tmp_buffer, "{s}.tmp", .{path});
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = data });
-    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
+    const cwd = Io.Dir.cwd();
+    {
+        const file = try cwd.createFile(io, tmp_path, .{});
+        defer file.close(io);
+        var writer = file.writer(io, &.{});
+        try writer.interface.writeAll(data);
+        try writer.interface.flush();
+        try file.sync(io);
+    }
+    try cwd.rename(tmp_path, cwd, path, io);
 }
