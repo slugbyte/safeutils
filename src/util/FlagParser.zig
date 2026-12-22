@@ -35,6 +35,13 @@ pub fn parse(flag_parser: *FlagParser, allocator: Allocator, args: []const [:0]c
     var positional_list = std.ArrayList([:0]const u8).empty;
     errdefer positional_list.deinit(allocator);
     while (iter.next()) |arg| {
+        // `--` ends option parsing so files named like flags (`-foo`) can be passed.
+        if (std.mem.eql(u8, arg, "--")) {
+            while (iter.next()) |rest| {
+                try positional_list.append(allocator, try allocator.dupeSentinel(u8, rest, 0));
+            }
+            break;
+        }
         if (try flag_parser.parseFn(flag_parser, arg, &iter) == .Positional) {
             try positional_list.append(allocator, try allocator.dupeSentinel(u8, arg, 0));
         }

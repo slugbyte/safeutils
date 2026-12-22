@@ -5,9 +5,18 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const EnvMap = util.env.Map;
 
-/// Returns $XDG_CACHE_HOME if set, otherwise falls back to $HOME/.cache.
+/// The value of an XDG base dir var, or null when unset, empty, or relative.
+/// The XDG spec says to ignore relative values; using them would put trash and
+/// undo logs under whatever the cwd happens to be.
+fn xdgVar(environ: *const EnvMap, key: []const u8) ?[]const u8 {
+    const value = util.env.getOptional(environ, key) orelse return null;
+    if (!std.fs.path.isAbsolute(value)) return null;
+    return value;
+}
+
+/// Returns $XDG_CACHE_HOME if set and absolute, otherwise falls back to $HOME/.cache.
 pub fn xdgCacheHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
-    if (util.env.getOptional(environ, "XDG_CACHE_HOME")) |xdg_path| {
+    if (xdgVar(environ, "XDG_CACHE_HOME")) |xdg_path| {
         return allocator.dupe(u8, xdg_path);
     }
     const home_dirpath = home(environ);
@@ -17,9 +26,9 @@ pub fn xdgCacheHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
     });
 }
 
-/// Returns $XDG_DATA_HOME if set, otherwise falls back to $HOME/.local/share.
+/// Returns $XDG_DATA_HOME if set and absolute, otherwise falls back to $HOME/.local/share.
 pub fn xdgDataHome(allocator: Allocator, environ: *const EnvMap) ![]const u8 {
-    if (util.env.getOptional(environ, "XDG_DATA_HOME")) |xdg_path| {
+    if (xdgVar(environ, "XDG_DATA_HOME")) |xdg_path| {
         return allocator.dupe(u8, xdg_path);
     }
     const home_dirpath = home(environ);
@@ -90,4 +99,24 @@ pub fn cwdAbsoluteFilepath(arena: Allocator, io: Io, original_path: []const u8) 
         const cwd_path_len = try Io.Dir.cwd().realPath(io, &cwd_path_buffer);
         return try std.fs.path.resolve(arena, &.{ cwd_path_buffer[0..cwd_path_len], original_path });
     }
+}
+
+const t = std.testing;
+
+test "TEST: xdgDataHome ignores empty and relative values" {
+    var environ: EnvMap = .init(t.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", "/home/u");
+    try environ.put("XDG_DATA_HOME", "");
+    const empty = try xdgDataHome(t.allocator, &environ);
+    defer t.allocator.free(empty);
+    try t.expectEqualStrings("/home/u/.local/share", empty);
+    try environ.put("XDG_DATA_HOME", "rel/data");
+    const relative = try xdgDataHome(t.allocator, &environ);
+    defer t.allocator.free(relative);
+    try t.expectEqualStrings("/home/u/.local/share", relative);
+    try environ.put("XDG_DATA_HOME", "/abs/data");
+    const absolute = try xdgDataHome(t.allocator, &environ);
+    defer t.allocator.free(absolute);
+    try t.expectEqualStrings("/abs/data", absolute);
 }

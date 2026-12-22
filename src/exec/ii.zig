@@ -1130,25 +1130,50 @@ fn fail(ctx: *Context, comptime format: []const u8, args: anytype) (Failed || Al
 
 // ---------------------------------------------------------------- install
 
+/// An env var's value, or null when it is unset or empty. An empty dir var would
+/// otherwise resolve to the cwd and scatter the store or bins across repos.
+fn envNonEmpty(ctx: *Context, key: []const u8) ?[]const u8 {
+    const value = ctx.environ_map.get(key) orelse return null;
+    if (value.len == 0) return null;
+    return value;
+}
+
 fn resolveDirs(ctx: *Context) !void {
     const cwd = try std.process.currentPathAlloc(ctx.io, ctx.arena);
     const bin_dir = ctx.flag_bin_dir orelse
-        ctx.environ_map.get("SAFEUTILS_II_BIN_DIR") orelse
+        envNonEmpty(ctx, "SAFEUTILS_II_BIN_DIR") orelse
         try std.fs.path.join(ctx.arena, &.{ util.dirpath.home(ctx.environ_map), ".local/bin" });
     const store_dir = ctx.flag_store_dir orelse
-        ctx.environ_map.get("SAFEUTILS_II_STORE_DIR") orelse
+        envNonEmpty(ctx, "SAFEUTILS_II_STORE_DIR") orelse
         try std.fs.path.join(ctx.arena, &.{ try util.dirpath.xdgDataHome(ctx.arena, ctx.environ_map), "ii" });
     ctx.bin_dir = try realpathOrSelf(ctx, try std.fs.path.resolve(ctx.arena, &.{ cwd, bin_dir }));
     ctx.store_dir = try realpathOrSelf(ctx, try std.fs.path.resolve(ctx.arena, &.{ cwd, store_dir }));
 }
 
-/// the real path of `path` with symlinks resolved, or `path` when it doesn't
-/// exist yet. keeps the same dir spelled two ways (/tmp, /private/tmp) equal.
+/// Bounds the ancestor walk in realpathOrSelf; a path has far fewer components.
+const REALPATH_ANCESTOR_MAX: usize = 4096;
+
+/// the real path of `path` with symlinks resolved. When `path` doesn't exist yet,
+/// the deepest existing ancestor is resolved and the missing tail appended, so a
+/// dir created later (/tmp/x/bin -> /private/tmp/x/bin) is spelled the same way
+/// before and after it exists.
 fn realpathOrSelf(ctx: *Context, path: []const u8) ![]const u8 {
-    return Io.Dir.realPathFileAbsoluteAlloc(ctx.io, path, ctx.arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return path,
-    };
+    std.debug.assert(std.fs.path.isAbsolute(path));
+    var ancestor: []const u8 = path;
+    var attempt: usize = 0;
+    while (attempt < REALPATH_ANCESTOR_MAX) : (attempt += 1) {
+        const real = Io.Dir.realPathFileAbsoluteAlloc(ctx.io, ancestor, ctx.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                ancestor = std.fs.path.dirname(ancestor) orelse return path;
+                continue;
+            },
+        };
+        if (ancestor.len == path.len) return real;
+        // Trim the separator; the root ancestor "/" already ends with one.
+        return try std.fs.path.join(ctx.arena, &.{ real, std.mem.trimStart(u8, path[ancestor.len..], "/") });
+    }
+    return path;
 }
 
 fn openStore(ctx: *Context) !Store {
@@ -1254,8 +1279,11 @@ fn checkParentInside(ctx: *Context, name: []const u8, template_dir: []const u8, 
         ancestor = std.fs.path.dirname(ancestor) orelse return;
     }
     const real = try realpathOrSelf(ctx, ancestor);
-    // Inside the template dir, or above it when the template dir does not exist yet.
-    if (isInsideOrEqual(real, template_dir) or isInsideOrEqual(template_dir, real)) return;
+    if (isInsideOrEqual(real, template_dir)) return;
+    // Above the template dir is only fine when the existing ancestor is itself lexically
+    // above it (the template dir does not exist yet). A dir under the template dir that
+    // resolves above it is a symlink escaping the template dir.
+    if (isInsideOrEqual(template_dir, real) and isInsideOrEqual(template_dir, ancestor)) return;
     return fail(ctx, "{s}: {s}: its directory {s} is really {s}, outside {s} (a symlink?)", .{ name, to, ancestor, real, template_dir });
 }
 
@@ -2469,11 +2497,11 @@ const Context = struct {
                     },
                     .@"--bin-dir" => {
                         self.flag_bin_dir = iter.next();
-                        if (self.flag_bin_dir == null) try self.reporter.pushError("--bin-dir value missing", .{});
+                        if (self.flag_bin_dir == null or self.flag_bin_dir.?.len == 0) try self.reporter.pushError("--bin-dir value missing", .{});
                     },
                     .@"--store-dir" => {
                         self.flag_store_dir = iter.next();
-                        if (self.flag_store_dir == null) try self.reporter.pushError("--store-dir value missing", .{});
+                        if (self.flag_store_dir == null or self.flag_store_dir.?.len == 0) try self.reporter.pushError("--store-dir value missing", .{});
                     },
                 },
                 .UnknownLong => |unknown| {

@@ -986,3 +986,16 @@ test "TEST: macos prune deletes stale trashinfo but keeps the trash file" {
     try testing.expect(!util.fileExists(tmp.dir, util.trash_info_dir ++ "/swap.txt.trashinfo"));
     try testing.expect(util.fileExists(tmp.dir, ".Trash/swap.txt"));
 }
+
+test "TEST: double dash ends flags so a file named like a flag can be trashed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "-foo.txt", "dash");
+
+    const result = runTrash(tmp.dir, &.{ "--", "-foo.txt" });
+    defer result.deinit();
+
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(!util.fileExists(tmp.dir, "-foo.txt"));
+}
