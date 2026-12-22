@@ -40,6 +40,10 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run integration tests");
 
+    // The util module's inline tests (WorkDir, NullByteDetectorWriter, ...).
+    const util_test = b.addTest(.{ .root_module = util_mod });
+    test_step.dependOn(&b.addRunArtifact(util_test).step);
+
     for (exe_names, 0..) |exe_name, i| {
         var test_options = b.addOptions();
         test_options.addOptionPath(

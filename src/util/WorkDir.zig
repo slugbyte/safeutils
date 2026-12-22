@@ -49,15 +49,26 @@ fn moveAcrossMountPoints(self: WorkDir, path_src: []const u8, path_dest: []const
             try self.dir.deleteFile(self.io, path_src);
         },
         .directory => {
-            try self.copyDirRecursive(path_src, path_dest);
+            // A failed copy must not leave a partial tree at dest: callers treat
+            // dest as "not created" on error, so the half copy would be orphaned.
+            errdefer self.dir.deleteTree(self.io, path_dest) catch {};
+            try self.copyDirRecursive(path_src, path_dest, 0);
             try self.dir.deleteTree(self.io, path_src);
         },
         else => return error.FileNotFound,
     }
 }
 
-/// recursively copy a directory tree from src to dest within self.dir
-fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8) !void {
+/// Bounds copyDirRecursive. Each frame holds ~3 path buffers, so this keeps the
+/// worst case well under the default 8 MiB main-thread stack.
+const COPY_DEPTH_MAX: usize = 256;
+
+/// recursively copy a directory tree from src to dest within self.dir.
+/// Errors on any entry it cannot copy, because the caller deletes the source
+/// afterwards and a skipped entry would be lost.
+fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8, depth: usize) !void {
+    if (depth >= COPY_DEPTH_MAX) return error.DirTreeTooDeep;
+
     // create the top-level destination directory
     self.dir.createDir(self.io, dest_path, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -76,15 +87,20 @@ fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8) 
         const child_src = try std.fs.path.join(fba_allocator, &.{ src_path, entry.name });
         const child_dest = try std.fs.path.join(fba_allocator, &.{ dest_path, entry.name });
 
-        switch (entry.kind) {
+        // Some filesystems (NFS, FUSE, xfs without ftype) report DT_UNKNOWN, so ask stat.
+        const kind = switch (entry.kind) {
+            .unknown => (try self.statNoFollow(child_src) orelse return error.FileNotFound).kind,
+            else => entry.kind,
+        };
+        switch (kind) {
             .file => try self.dir.copyFile(child_src, self.dir, child_dest, self.io, .{}),
             .sym_link => {
                 var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const link_target = try self.readLink(child_src, &link_buffer);
                 try self.dir.symLink(self.io, link_target, child_dest, .{});
             },
-            .directory => try self.copyDirRecursive(child_src, child_dest),
-            else => {},
+            .directory => try self.copyDirRecursive(child_src, child_dest, depth + 1),
+            else => return error.UnsupportedFileKind,
         }
     }
 }

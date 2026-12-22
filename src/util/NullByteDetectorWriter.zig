@@ -23,7 +23,8 @@ pub fn init(buffer: []u8) !NullByteDetectorWriter {
     };
 }
 
-fn implDrain(w: *std.Io.Writer, data: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+fn implDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    std.debug.assert(data.len > 0);
     var self = @as(*NullByteDetectorWriter, @fieldParentPtr("interface", w));
     const buffered = w.buffered();
     w.end = 0;
@@ -34,21 +35,37 @@ fn implDrain(w: *std.Io.Writer, data: []const []const u8, _: usize) std.Io.Write
         }
     }
 
-    for (data) |item| {
+    // The drain contract requires returning exactly how many bytes of `data` were consumed,
+    // otherwise Reader.stream and writeSplatAll miscount and can panic or re-read bytes.
+    var consumed: usize = 0;
+    for (data, 0..) |item, index| {
         for (item) |char| {
             if (char == 0) {
                 self.contains_null = true;
                 return std.Io.Writer.Error.WriteFailed; // null found so stop and terminate future writes
             }
         }
+        const repeat = if (index == data.len - 1) splat else 1;
+        consumed += item.len * repeat;
     }
+    return consumed;
+}
 
-    // end of stream (flush exits when w.end is 0 and return value is 0)
-    if (data.len == 1 and data[0].len == 0) {
-        w.end = 0;
-        return 0;
-    }
+const t = std.testing;
 
-    // a garbage non-zero number
-    return 420;
+test "TEST: NullByteDetectorWriter sees bytes still in the buffer after flush" {
+    var buffer: [1024]u8 = undefined;
+    var detector = try NullByteDetectorWriter.init(&buffer);
+    detector.interface.writeAll("tiny\x00png") catch {};
+    try t.expect(!detector.contains_null);
+    detector.interface.flush() catch {};
+    try t.expect(detector.contains_null);
+}
+
+test "TEST: NullByteDetectorWriter reports text as text" {
+    var buffer: [4]u8 = undefined;
+    var detector = try NullByteDetectorWriter.init(&buffer);
+    try detector.interface.writeAll("hello world, longer than the buffer");
+    try detector.interface.flush();
+    try t.expect(!detector.contains_null);
 }

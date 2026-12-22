@@ -182,3 +182,8 @@ pub fn debugPrintFlagFields(comptime T: type, value: T) void {
         }
     }
 }
+
+test {
+    // Pull in the inline tests of every util file imported above.
+    std.testing.refAllDecls(@This());
+}

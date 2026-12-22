@@ -346,6 +346,8 @@ pub fn fzfPreview(ctx: *Context, trash_name: []const u8) !void {
             var null_detector_buffer: [1024]u8 = undefined;
             var null_detector = try NullByteDetectorWriter.init(&null_detector_buffer);
             _ = reader.interface.streamRemaining(&null_detector.interface) catch {};
+            // Bytes are only scanned on drain, so flush to scan the final partial buffer.
+            null_detector.interface.flush() catch {};
 
             // fzf --preview doenst pass a tty as stdout so we caint use util.term.winwidth to set the
             // viu width. my workaroud is that i pass a --viu-width flag when seting the --preview command
