@@ -1,7 +1,7 @@
 # ii
 > created: 2026-12-02, redesigned: 2026-12-03
 
-> Changed by `note/ii-app-spec.md` (2026-12-05): ii only releases (no dev
+> Changed by `note/ii/ii-app-spec.md` (2026-12-05): ii only releases (no dev
 > builds, `.dev`, `--dev`, or `II_VARIANT`), `ii.zon` is `.spec = 2`, a
 > target can install more than its bin with `.install`, and the store keeps
 > `builds/<name>/<id>/<n>` with `installed.zon` at `.spec = 2`. Where the two
@@ -144,7 +144,7 @@ none), and everything else is kept byte for byte. `--changelog` is normalized
 (CRLF to LF, trailing whitespace and outer blank lines trimmed) and must be
 a concise list of `- ` bullets (continuations indented by two spaces), no
 headings or blank lines. Details in
-`note/ii-changelog-spec.md`.
+`note/ii/ii-changelog-spec.md`.
 
 ### Version lives only in `ii.re.zon`
 
@@ -287,9 +287,9 @@ target, repo, version, desc, date, commit, and dirty flag.
    - Zig stamp via `-Dii-*` options (no cache poisoning), zig builds in their
      own prefix; rust binary found from cargo's JSON output.
 6. **Done (2026-12-04).** "install it" in the help, `--changelog` (required)
-   and `CHANGELOG.md`, see `note/ii-changelog-spec.md`.
+   and `CHANGELOG.md`, see `note/ii/ii-changelog-spec.md`.
 7. **Done (2026-12-05).** Release only, `.install`, and the store with
-   installs, see `note/ii-app-spec.md`.
+   installs, see `note/ii/ii-app-spec.md`.
 8. Later: fish completions per version, `--doctor` (is `~/.local/bin` on PATH),
    `mise exec` when the repo has `mise.toml`.
 
