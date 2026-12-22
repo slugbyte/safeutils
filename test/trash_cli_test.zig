@@ -27,7 +27,10 @@ fn runTrashWithEnv(cwd_dir: std.Io.Dir, args: []const []const u8, env_overrides:
 
 fn runTrashViaScript(cwd_dir: std.Io.Dir, shell_command: []const u8) !util.CliResult {
     const argv = [_][]const u8{ "script", "-qfec", shell_command, "/dev/null" };
-    return util.runArgv(&argv, cwd_dir, null) catch |err| switch (err) {
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    util.applySandboxEnv(&env_map);
+    return util.runArgv(&argv, cwd_dir, &env_map) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };

@@ -37,11 +37,54 @@ pub fn runBinaryWithEnv(exe_path: []const u8, cwd_dir: Io.Dir, args: []const []c
 
     var env_map = testing.environ.createMap(testing.allocator) catch @panic("failed to read env map");
     defer env_map.deinit();
+    // Every binary starts from a sandboxed HOME, XDG and trash so tests never write to the
+    // user's real trash or undo logs. Callers' overrides are applied on top.
+    applySandboxEnv(&env_map);
     for (env_overrides) |item| {
         env_map.put(item.key, item.value) catch @panic("failed to set env var");
     }
 
     return runArgv(argv.items, cwd_dir, &env_map) catch @panic("failed to run binary");
+}
+
+/// One sandbox per test process. It lives under the zig cache and is never cleaned up,
+/// because tests from the same process share it and none of them own its lifetime.
+var sandbox_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+var sandbox_path_len: ?usize = null;
+
+fn sandboxPath() []const u8 {
+    if (sandbox_path_len) |len| return sandbox_path_buffer[0..len];
+    var tmp = testing.tmpDir(.{});
+    tmp.dir.createDirPath(io, ".Trash") catch @panic("failed to create sandbox trash dir");
+    tmp.dir.createDirPath(io, ".xdg-data/Trash/files") catch @panic("failed to create sandbox trash files dir");
+    tmp.dir.createDirPath(io, ".xdg-data/Trash/info") catch @panic("failed to create sandbox trash info dir");
+    tmp.dir.createDirPath(io, ".xdg-cache") catch @panic("failed to create sandbox cache dir");
+    const len = tmp.dir.realPath(io, &sandbox_path_buffer) catch @panic("failed to resolve sandbox path");
+    tmp.dir.close(io);
+    sandbox_path_len = len;
+    return sandbox_path_buffer[0..len];
+}
+
+/// Point HOME, XDG and (on macOS) the trash dir at the shared sandbox.
+pub fn applySandboxEnv(env_map: *std.process.Environ.Map) void {
+    const sandbox = sandboxPath();
+    const SandboxVar = struct { key: []const u8, sub_path: []const u8 };
+    const vars = [_]SandboxVar{
+        .{ .key = "HOME", .sub_path = "" },
+        .{ .key = "XDG_DATA_HOME", .sub_path = "/.xdg-data" },
+        .{ .key = "XDG_CACHE_HOME", .sub_path = "/.xdg-cache" },
+    };
+    for (vars) |item| {
+        const value = std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ sandbox, item.sub_path }) catch @panic("OOM");
+        defer testing.allocator.free(value);
+        env_map.put(item.key, value) catch @panic("failed to set env var");
+    }
+    if (builtin.os.tag == .macos) {
+        // /usr/bin/trash ignores $HOME, so force the manual trash path into the sandbox.
+        const mac_trash = std.fmt.allocPrint(testing.allocator, "{s}/.Trash", .{sandbox}) catch @panic("OOM");
+        defer testing.allocator.free(mac_trash);
+        env_map.put("SAFEUTILS_TRASH_DIR", mac_trash) catch @panic("failed to set env var");
+    }
 }
 
 /// Spawn `argv` in `cwd_dir`, collect stdout and stderr, and wait for it to exit.
