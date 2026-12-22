@@ -63,6 +63,9 @@ const UndoData = struct {
     original_path: []const u8,
     trash_path: []const u8,
     trashinfo_path: []const u8,
+    /// inode of the trashed item, so undo never restores a different item that later
+    /// took the same trash name. null in entries written before this field existed.
+    inode: ?u64 = null,
 };
 
 const TrashUndoLog = util.UndoLog.UndoLog(UndoData);
@@ -166,10 +169,12 @@ pub fn main(init: std.process.Init) !void {
             try ctx.cwd.absolutePathZ(ctx.arena, trashinfo_path)
         else
             "";
+        const trashed_stat = try ctx.cwd.statNoFollow(abs_trash_path);
         try undo_files.append(ctx.arena, .{
             .original_path = original_path,
             .trash_path = abs_trash_path,
             .trashinfo_path = abs_trashinfo_path,
+            .inode = if (trashed_stat) |value| @as(u64, @intCast(value.inode)) else null,
         });
 
         success_count +|= 1;
@@ -228,7 +233,7 @@ pub const RevertInfo = struct {
             ctx.reporter.EXIT_WITH_REPORT(1);
         }
 
-        const trashinfo = Trashinfo.parse(try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
+        const trashinfo = try Trashinfo.parse(ctx.arena, try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
         const revert_path = trashinfo.revert_path orelse {
             try ctx.reporter.pushError("trashinfo missing Path= entry: ({s})", .{trashinfo_path});
             ctx.reporter.EXIT_WITH_REPORT(1);
@@ -254,12 +259,15 @@ const Trashinfo = struct {
     /// macOS only, inode of the trash file when it was trashed
     inode: ?u64 = null,
 
-    fn parse(content: []const u8) Trashinfo {
+    fn parse(arena: Allocator, content: []const u8) !Trashinfo {
         var result: Trashinfo = .{};
         var iter_lines = std.mem.splitScalar(u8, content, '\n');
-        while (iter_lines.next()) |line| {
+        while (iter_lines.next()) |line_raw| {
+            // Only strip CR: a path may really begin or end with a space.
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (result.revert_path == null and line.len > 5 and util.startsWithIgnoreCase(line, "path=")) {
-                result.revert_path = util.trim(line[5..]);
+                // Path= is percent-encoded per the trash spec (other tools write "my%20file").
+                result.revert_path = try util.trashinfo.decodePath(arena, line[5..]);
             } else if (std.mem.startsWith(u8, line, util.trashinfo.INODE_KEY)) {
                 result.inode = std.fmt.parseInt(u64, util.trim(line[util.trashinfo.INODE_KEY.len..]), 10) catch null;
             }
@@ -433,7 +441,7 @@ pub fn pruneTrash(ctx: *Context) !void {
         const trash_path = try std.fs.path.join(ctx.arena, &.{ ctx.trash_paths.files_dir, trash_name });
         const is_dead = if (try ctx.cwd.statNoFollow(trash_path)) |trash_stat| blk: {
             const trashinfo_path = try std.fs.path.join(ctx.arena, &.{ ctx.trash_paths.info_dir, entry.name });
-            const trashinfo = Trashinfo.parse(try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
+            const trashinfo = try Trashinfo.parse(ctx.arena, try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
             break :blk trashinfo.isStaleFor(trash_stat);
         } else true;
 
@@ -467,7 +475,14 @@ pub fn undoTrash(ctx: *Context) !void {
     // Pre-flight: validate every restore target before moving anything.
     var preflight_ok = true;
     for (files) |file| {
-        if (try ctx.cwd.statNoFollow(file.trash_path) == null) {
+        if (try ctx.cwd.statNoFollow(file.trash_path)) |trash_stat| {
+            if (file.inode) |inode| {
+                if (inode != @as(u64, @intCast(trash_stat.inode))) {
+                    try ctx.reporter.pushError("undo failed: trash file was replaced by a different item: ({s})", .{file.trash_path});
+                    preflight_ok = false;
+                }
+            }
+        } else {
             try ctx.reporter.pushError("undo failed: trash file missing: ({s})", .{file.trash_path});
             preflight_ok = false;
         }
@@ -475,8 +490,9 @@ pub fn undoTrash(ctx: *Context) !void {
             try ctx.reporter.pushError("undo failed: original path already exists: ({s})", .{file.original_path});
             preflight_ok = false;
         }
+        // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
         if (std.fs.path.dirname(file.original_path)) |parent| {
-            const parent_stat = try ctx.cwd.statNoFollow(parent);
+            const parent_stat = try ctx.cwd.stat(parent);
             if (parent_stat == null or parent_stat.?.kind != .directory) {
                 try ctx.reporter.pushError("undo failed: parent directory missing: ({s})", .{parent});
                 preflight_ok = false;
@@ -498,6 +514,26 @@ pub fn undoTrash(ctx: *Context) !void {
 
     // Remove the entry from the log only after successful undo.
     try TrashUndoLog.write(ctx.io, log_path, entries[0 .. entries.len - 1]);
+}
+
+/// POSIX single-quote `value` (`'` becomes `'\''`). fish accepts the same form.
+fn appendShellQuoted(arena: Allocator, list: *std.ArrayList(u8), value: []const u8) !void {
+    try list.append(arena, '\'');
+    for (value) |char| {
+        if (char == '\'') {
+            try list.appendSlice(arena, "'\\''");
+        } else {
+            try list.append(arena, char);
+        }
+    }
+    try list.append(arena, '\'');
+}
+
+test "TEST: appendShellQuoted wraps and escapes single quotes" {
+    var list = std.ArrayList(u8).empty;
+    defer list.deinit(std.testing.allocator);
+    try appendShellQuoted(std.testing.allocator, &list, "/tmp/it's; rm x");
+    try std.testing.expectEqualStrings("'/tmp/it'\\''s; rm x'", list.items);
 }
 
 pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
@@ -523,7 +559,7 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
             if (builtin.os.tag == .macos) {
                 const trash_entry_path = try std.fs.path.join(ctx.arena, &.{ ctx.trash_paths.files_dir, entry.name });
                 const trash_stat = try ctx.cwd.statNoFollow(trash_entry_path) orelse continue;
-                const trashinfo = Trashinfo.parse(try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
+                const trashinfo = try Trashinfo.parse(ctx.arena, try ctx.cwd.filepathRead(ctx.arena, trashinfo_path));
                 if (trashinfo.isStaleFor(trash_stat)) continue;
             }
             try fzf_option_list.appendSlice(ctx.arena, entry.name);
@@ -552,13 +588,15 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
     };
     const preview_command_trash_flags: []const u8 = blk: {
         var flags = std.ArrayList(u8).empty;
+        // fzf runs --preview through $SHELL, so quote paths to keep spaces and
+        // shell syntax in a dir name from splitting or running as commands.
         if (ctx.flag_trash_dir) |path| {
             try flags.appendSlice(ctx.arena, " --trash-dir ");
-            try flags.appendSlice(ctx.arena, path);
+            try appendShellQuoted(ctx.arena, &flags, path);
         }
         if (ctx.flag_trash_info_dir) |path| {
             try flags.appendSlice(ctx.arena, " --trash-info-dir ");
-            try flags.appendSlice(ctx.arena, path);
+            try appendShellQuoted(ctx.arena, &flags, path);
         }
         break :blk flags.items;
     };

@@ -45,10 +45,25 @@ pub fn resolve(allocator: Allocator, environ: *const util.env.Map, options: Reso
             }
             break :blk try util.dirpath.trashInfo(allocator, environ);
         },
-        // macOS keeps .trashinfo files in safeutils' own dir (see dirpath.trashInfo),
-        // so it is not derived from the trash files dir like on linux.
-        .macos => options.cli_trash_info_dir orelse env_trash_info_dir orelse
-            try util.dirpath.trashInfo(allocator, environ),
+        // macOS keeps .trashinfo files for ~/.Trash in safeutils' own dir (see
+        // dirpath.trashInfo). An overridden trash dir gets its own info dir, like on
+        // linux: sharing the default one would let --prune against the custom dir
+        // delete every real trashinfo, and same-named items would overwrite them.
+        .macos => blk: {
+            if (options.cli_trash_info_dir) |path| {
+                break :blk path;
+            }
+            if (env_trash_info_dir) |path| {
+                break :blk path;
+            }
+            if (options.cli_trash_dir != null or env_trash_dir != null) {
+                const default_files_dir = try util.dirpath.trash(allocator, environ);
+                if (!std.mem.eql(u8, std.mem.trimEnd(u8, files_dir, "/"), std.mem.trimEnd(u8, default_files_dir, "/"))) {
+                    break :blk try deriveInfoDirFromFilesDir(allocator, files_dir);
+                }
+            }
+            break :blk try util.dirpath.trashInfo(allocator, environ);
+        },
         else => @compileError("os not supported"),
     };
 

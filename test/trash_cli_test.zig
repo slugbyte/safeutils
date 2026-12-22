@@ -855,7 +855,53 @@ test "TEST: macos writes trashinfo with inode to safeutils cache dir" {
     const trashinfo = try util.readFile(tmp.dir, ".xdg-cache/safeutils/trash/info.txt.trashinfo");
     defer testing.allocator.free(trashinfo);
     try testing.expect(std.mem.startsWith(u8, trashinfo, "[Trash Info]\nPath=/"));
-    try testing.expect(std.mem.indexOf(u8, trashinfo, "/info.txt\nX-Safeutils-Inode=") != null);
+    try testing.expect(std.mem.indexOf(u8, trashinfo, "/info.txt\nDeletionDate=") != null);
+    try testing.expect(std.mem.indexOf(u8, trashinfo, "\nX-Safeutils-Inode=") != null);
+}
+
+test "TEST: trashinfo Path is percent-encoded and revert decodes it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "my file 50%.txt", "spaced");
+
+    const trash_result = runTrash(tmp.dir, &.{"my file 50%.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    const info_path = try std.fmt.allocPrint(testing.allocator, "{s}/my file 50%.txt.trashinfo", .{util.trash_info_dir});
+    defer testing.allocator.free(info_path);
+    const trashinfo = try util.readFile(tmp.dir, info_path);
+    defer testing.allocator.free(trashinfo);
+    try testing.expect(std.mem.indexOf(u8, trashinfo, "/my%20file%2050%25.txt\n") != null);
+
+    const revert_result = runTrash(tmp.dir, &.{ "--revert", "my file 50%.txt" });
+    defer revert_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), revert_result.code);
+    try testing.expect(util.fileExists(tmp.dir, "my file 50%.txt"));
+}
+
+test "TEST: undo refuses when the trashed item was replaced under the same name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "a.txt", "first");
+    const trash_result = runTrash(tmp.dir, &.{"a.txt"});
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    // Replace the trashed item with a different file under the same trash name.
+    const trashed_path = try std.fmt.allocPrint(testing.allocator, "{s}/a.txt", .{util.trash_files_dir});
+    defer testing.allocator.free(trashed_path);
+    // Rename a new file over it while the old one still exists, so the inode must differ.
+    try util.writeFile(tmp.dir, "replacement.txt", "someone else");
+    try tmp.dir.rename("replacement.txt", tmp.dir, trashed_path, io);
+
+    const undo_result = runTrash(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expect(undo_result.code != null and undo_result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "replaced") != null);
+    try testing.expect(!util.fileExists(tmp.dir, "a.txt"));
 }
 
 test "TEST: macos revert refuses stale trashinfo" {
@@ -998,4 +1044,16 @@ test "TEST: double dash ends flags so a file named like a flag can be trashed" {
 
     try testing.expectEqual(@as(?u8, 0), result.code);
     try testing.expect(!util.fileExists(tmp.dir, "-foo.txt"));
+}
+
+test "TEST: a custom trash dir gets its own info dir next to it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "c.txt", "custom");
+    const result = runTrash(tmp.dir, &.{ "--trash-dir", "custom/files", "c.txt" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(util.fileExists(tmp.dir, "custom/files/c.txt"));
+    try testing.expect(util.fileExists(tmp.dir, "custom/info/c.txt.trashinfo"));
 }
