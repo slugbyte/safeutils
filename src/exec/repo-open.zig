@@ -131,9 +131,23 @@ pub fn main(init: std.process.Init) !void {
     ctx.reporter.EXIT_WITH_REPORT(0);
 }
 
+/// Bounds the parent walk so a pathological cwd cannot spin forever.
+const MAX_PARENT_DEPTH: usize = 4096;
+
+/// Walk from cwd up to the filesystem root so repo-open works from any subdirectory.
+/// The nearest marker wins, which matches how git and jj resolve nested repositories.
 fn detectRepoKind(ctx: *Context) !RepoKind {
-    if (try ctx.cwd.statNoFollow(".jj") != null) return .jj;
-    if (try ctx.cwd.statNoFollow(".git") != null) return .git;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var dir_path: ?[]const u8 = try ctx.cwd.realpathDir(&path_buffer);
+    var depth: usize = 0;
+    while (dir_path) |current| : (depth += 1) {
+        if (depth >= MAX_PARENT_DEPTH) break;
+        const jj_path = try std.fs.path.join(ctx.arena, &.{ current, ".jj" });
+        if (try ctx.cwd.statNoFollow(jj_path) != null) return .jj;
+        const git_path = try std.fs.path.join(ctx.arena, &.{ current, ".git" });
+        if (try ctx.cwd.statNoFollow(git_path) != null) return .git;
+        dir_path = std.fs.path.dirname(current);
+    }
     try ctx.reporter.pushError("not inside a jj or git repository", .{});
     ctx.reporter.EXIT_WITH_REPORT(1);
 }
@@ -182,11 +196,12 @@ fn selectRemote(ctx: *Context, repo_kind: RepoKind) !RepoRemote {
 fn parseSelectedRemote(ctx: *Context, remote: RemoteEntry) !RepoRemote {
     const parsed = parseRemoteUrl(remote.url) catch |err| switch (err) {
         error.UnsupportedRemoteHost => {
-            try ctx.reporter.pushError("unsupported remote host for '{s}': {s}", .{ remote.name, remote.url });
+            // Redact userinfo because https remotes often embed access tokens.
+            try ctx.reporter.pushError("unsupported remote host for '{s}': {s}", .{ remote.name, try redactUserinfo(ctx.arena, remote.url) });
             ctx.reporter.EXIT_WITH_REPORT(1);
         },
         error.InvalidRemoteUrl => {
-            try ctx.reporter.pushError("could not parse remote url for '{s}': {s}", .{ remote.name, remote.url });
+            try ctx.reporter.pushError("could not parse remote url for '{s}': {s}", .{ remote.name, try redactUserinfo(ctx.arena, remote.url) });
             ctx.reporter.EXIT_WITH_REPORT(1);
         },
     };
@@ -324,9 +339,10 @@ fn runCommandCapture(ctx: *Context, args: []const []const u8) !CommandResult {
         .argv = args,
         .stdout_limit = .limited(MAX_CAPTURE_BYTES),
         .stderr_limit = .limited(MAX_CAPTURE_BYTES),
-    }) catch |err| switch (err) {
-        error.StreamTooLong => return error.OutputTooLarge,
-        else => return err,
+    }) catch |err| {
+        // Report spawn failures (e.g. jj not installed) as a user-facing error instead of a raw trace.
+        try ctx.reporter.pushError("failed to run '{s}': {t}", .{ args[0], err });
+        ctx.reporter.EXIT_WITH_REPORT(1);
     };
 
     const exit_code: ?u8 = switch (result.term) {
@@ -352,31 +368,16 @@ fn parseRemoteUrl(url_raw: []const u8) !ParsedRemote {
     var host: []const u8 = undefined;
     var path: []const u8 = undefined;
 
-    if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) {
-        const scheme_index = std.mem.indexOf(u8, url, "://").?;
+    if (std.mem.indexOf(u8, url, "://")) |scheme_index| {
+        // Any scheme (https, ssh, git, git+ssh, ...) has the same authority/path shape.
         const after_scheme = url[scheme_index + 3 ..];
         const slash_index = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return error.InvalidRemoteUrl;
-        host = after_scheme[0..slash_index];
-        path = after_scheme[slash_index + 1 ..];
-    } else if (std.mem.startsWith(u8, url, "ssh://")) {
-        const after_scheme = url[6..];
-        const slash_index = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return error.InvalidRemoteUrl;
-        var host_part = after_scheme[0..slash_index];
-        if (std.mem.indexOfScalar(u8, host_part, '@')) |at_index| {
-            host_part = host_part[at_index + 1 ..];
-        }
-        host = host_part;
+        host = stripUserinfo(after_scheme[0..slash_index]);
         path = after_scheme[slash_index + 1 ..];
     } else {
         const colon_index = std.mem.indexOfScalar(u8, url, ':') orelse return error.InvalidRemoteUrl;
-        const left = url[0..colon_index];
-        const right = url[colon_index + 1 ..];
-        if (std.mem.indexOfScalar(u8, left, '@')) |at_index| {
-            host = left[at_index + 1 ..];
-        } else {
-            host = left;
-        }
-        path = right;
+        host = stripUserinfo(url[0..colon_index]);
+        path = url[colon_index + 1 ..];
     }
 
     const host_clean = trimPort(host);
@@ -390,20 +391,48 @@ fn parseRemoteUrl(url_raw: []const u8) !ParsedRemote {
         return error.InvalidRemoteUrl;
     }
 
-    const provider = if (std.mem.eql(u8, host_clean, "github.com"))
-        Provider.github
-    else if (std.mem.eql(u8, host_clean, "gitlab.com"))
-        Provider.gitlab
-    else if (std.mem.eql(u8, host_clean, "codeberg.org"))
-        Provider.codeberg
+    // Hostnames are case-insensitive, so match ignoring case and emit the canonical lowercase host.
+    const provider: Provider = if (std.ascii.eqlIgnoreCase(host_clean, "github.com"))
+        .github
+    else if (std.ascii.eqlIgnoreCase(host_clean, "gitlab.com"))
+        .gitlab
+    else if (std.ascii.eqlIgnoreCase(host_clean, "codeberg.org"))
+        .codeberg
     else
         return error.UnsupportedRemoteHost;
 
     return .{
-        .host = host_clean,
+        .host = providerHost(provider),
         .repo_path = repo_path,
         .provider = provider,
     };
+}
+
+fn providerHost(provider: Provider) []const u8 {
+    return switch (provider) {
+        .github => "github.com",
+        .gitlab => "gitlab.com",
+        .codeberg => "codeberg.org",
+    };
+}
+
+/// Drop `user@` or `user:token@` from an authority. Use the last '@' because an
+/// unescaped password may itself contain '@'.
+fn stripUserinfo(authority: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at_index| {
+        return authority[at_index + 1 ..];
+    }
+    return authority;
+}
+
+/// Replace the userinfo of a scheme URL with `***` so error messages never print tokens.
+fn redactUserinfo(arena: Allocator, url: []const u8) ![]const u8 {
+    const scheme_index = std.mem.indexOf(u8, url, "://") orelse return url;
+    const authority_start = scheme_index + 3;
+    const after_scheme = url[authority_start..];
+    const authority_end = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
+    const at_index = std.mem.lastIndexOfScalar(u8, after_scheme[0..authority_end], '@') orelse return url;
+    return try util.fmt(arena, "{s}***{s}", .{ url[0..authority_start], after_scheme[at_index..] });
 }
 
 fn trimPort(host: []const u8) []const u8 {
@@ -522,3 +551,32 @@ const Context = struct {
         return .Positional;
     }
 };
+
+const t = std.testing;
+
+test "TEST: parseRemoteUrl strips https userinfo and tokens" {
+    const parsed = try parseRemoteUrl("https://user:tok@en@github.com/a/b.git");
+    try t.expectEqualStrings("github.com", parsed.host);
+    try t.expectEqualStrings("a/b", parsed.repo_path);
+    const parsed_user = try parseRemoteUrl("https://user@gitlab.com/g/sub/p");
+    try t.expectEqual(Provider.gitlab, parsed_user.provider);
+    try t.expectEqualStrings("g/sub/p", parsed_user.repo_path);
+}
+
+test "TEST: parseRemoteUrl accepts other schemes and mixed-case hosts" {
+    const git_scheme = try parseRemoteUrl("git://github.com/a/b.git");
+    try t.expectEqual(Provider.github, git_scheme.provider);
+    const git_ssh = try parseRemoteUrl("git+ssh://git@codeberg.org:22/a/b");
+    try t.expectEqual(Provider.codeberg, git_ssh.provider);
+    try t.expectEqualStrings("a/b", git_ssh.repo_path);
+    const scp_upper = try parseRemoteUrl("git@GitHub.com:a/b.git");
+    try t.expectEqualStrings("github.com", scp_upper.host);
+}
+
+test "TEST: redactUserinfo hides credentials only when present" {
+    const redacted = try redactUserinfo(t.allocator, "https://user:tok@bitbucket.org/a/b");
+    defer t.allocator.free(redacted);
+    try t.expectEqualStrings("https://***@bitbucket.org/a/b", redacted);
+    const plain = try redactUserinfo(t.allocator, "git@bitbucket.org:a/b");
+    try t.expectEqualStrings("git@bitbucket.org:a/b", plain);
+}

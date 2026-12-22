@@ -201,3 +201,21 @@ test "jj defaults to repo root unless ref flag is provided" {
     try testing.expectEqual(@as(?u8, 0), branch_result.code);
     try testing.expect(std.mem.indexOf(u8, branch_result.stderr, "https://github.com/slugbyte/safeutils/tree/my%2Fbranch") != null);
 }
+
+test "git repo is detected from a subdirectory by walking up parents" {
+    try ensureCommandExists("git");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try initGitRepoWithRemote(&tmp, "git@github.com:slugbyte/safeutils.git");
+    try tmp.dir.createDirPath(io, "src/nested");
+    var nested = try tmp.dir.openDir(io, "src/nested", .{});
+    defer nested.close(io);
+
+    const result = runRepoOpen(nested, &.{"-p"});
+    defer result.deinit();
+
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils/tree/main") != null);
+}
