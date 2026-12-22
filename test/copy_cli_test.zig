@@ -599,3 +599,105 @@ test "copy refuses a dest that is the src through a symlinked dir" {
     defer testing.allocator.free(content);
     try testing.expectEqualStrings("precious", content);
 }
+
+// ============================================================================
+// Safety: refuse copies that would clobber src, odd dest shapes
+// ============================================================================
+test "trash clobber refuses when dest contains src" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a");
+    try util.writeFile(tmp.dir, "a/file", "keep me");
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-t", "a/file", "a" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "dest contains src") != null);
+    try testing.expect(util.fileExists(tmp.dir, "a/file"));
+}
+
+test "copying dot into a dir uses the cwd name, not the dir itself" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "x");
+    try util.writeFile(tmp.dir, "proj/f.txt", "proj");
+    try util.writeFile(tmp.dir, "x/keep.txt", "keep");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+
+    const result = runCopyIsolated(proj, &.{ "-d", ".", "../x/" });
+    defer result.deinit();
+
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(util.fileExists(tmp.dir, "x/keep.txt"));
+    try testing.expect(util.fileExists(tmp.dir, "x/proj/f.txt"));
+}
+
+test "missing dest with trailing slash errors instead of creating a file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "f", "data");
+
+    const result = runCopyIsolated(tmp.dir, &.{ "f", "newdir/" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "dest dir not found") != null);
+    try testing.expect(!util.fileExists(tmp.dir, "newdir"));
+}
+
+test "merge into a symlink dest without trailing slash is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "real");
+    try util.writeFile(tmp.dir, "src/a.txt", "a");
+    try tmp.dir.symLink(io, "real", "link", .{});
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-mt", "src", "link" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "dest is a symlink") != null);
+    const stat = try tmp.dir.statFile(io, "link", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, stat.kind);
+}
+
+test "undo trashes a copy that was edited instead of deleting it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "src.txt", "original");
+    const copy_result = runCopyIsolated(tmp.dir, &.{ "src.txt", "dest.txt" });
+    defer copy_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), copy_result.code);
+
+    try util.writeFile(tmp.dir, "dest.txt", "edited after copy");
+    const undo_result = runCopyIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try testing.expect(!util.fileExists(tmp.dir, "dest.txt"));
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "trashed") != null);
+}
+
+test "copied dirs keep private permissions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "priv/sub");
+    try util.writeFile(tmp.dir, "priv/sub/secret", "s");
+    try tmp.dir.setFilePermissions(io, "priv/sub", .fromMode(0o700), .{});
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-d", "priv", "out" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+
+    const stat = try tmp.dir.statFile(io, "out/sub", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
+}

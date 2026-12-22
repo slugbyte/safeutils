@@ -54,7 +54,7 @@ pub const help_msg =
     \\  copy boom.zig bap.zig     Copy boom.zig to bap.zig
     \\  copy -dt util src         Copy util to src (trash src if exists)
     \\  copy -db util src/        Copy util to src/util (backup src/util if exists)
-    \\  copy -m util test src     Merge util and test dirs into src dir (error if conflicts)
+    \\  copy -m util test src/    Merge util and test dirs into src dir (error if conflicts)
     \\  copy -mt util test src/   Copy test and util into src (src/util src/test) (trash non dir-on-dir conflicts)
     \\  copy -c **.png img        Create img dir and put all the pngs in it.      
 ;
@@ -126,6 +126,17 @@ fn resolveDestination(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]
     else
         try ctx.cwd.statNoFollow(dest_input);
 
+    // Merge follows the dest symlink above, but clobber() does not, so a symlink dest
+    // would be trashed instead of merged into. Refuse it; "link/" still works.
+    if (ctx.flag_dir_style == .Merge and !util.endsWith(dest_input, "/")) {
+        if (try ctx.cwd.statNoFollow(dest_input)) |link_stat| {
+            if (link_stat.kind == .sym_link) {
+                try ctx.reporter.pushError("dest is a symlink, pass the real dir path or add '/': ({s})", .{dest_input});
+                return false;
+            }
+        }
+    }
+
     if (dest_stat) |stat| {
         if (ctx.flag_create) {
             ctx.flag_create = false;
@@ -148,6 +159,9 @@ fn resolveDestination(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]
             try ctx.cwd.dir.createDirPath(ctx.io, dest_input);
             should_join_src_to_dest = true;
             ctx.flag_create = false;
+        } else if (util.endsWith(dest_input, "/")) {
+            // A trailing '/' asks to copy into a dir; creating a file named like it is wrong.
+            try ctx.reporter.pushError("dest dir not found: ({s}), use --create", .{dest_input});
         } else {
             if (src_input.len > 1 and ctx.flag_dir_style != .Merge) {
                 try ctx.reporter.pushError("to copy multiple src files dest must be a dir", .{});
@@ -174,15 +188,26 @@ fn expandSources(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]const
             }
             const dest_name = dest: {
                 if (should_join_src_to_dest) {
-                    break :dest try ctx.cwd.absolutePathZ(ctx.arena, try path.joinZ(ctx.arena, &.{ dest_input, path.basename(src_path) }));
+                    // Take the basename of the resolved src: basename(".") is "." and
+                    // joining it would name dest itself instead of a child of dest.
+                    const src_name = path.basename(try ctx.cwd.absolutePathZ(ctx.arena, src_path));
+                    if (src_name.len == 0) {
+                        try ctx.reporter.pushError("cannot copy the root dir into a dir: ({s})", .{src_path});
+                        continue;
+                    }
+                    break :dest try ctx.cwd.absolutePathZ(ctx.arena, try path.joinZ(ctx.arena, &.{ dest_input, src_name }));
                 } else {
                     break :dest try ctx.cwd.absolutePathZ(ctx.arena, dest_input);
                 }
             };
+            // Resolve symlinked parents once per top-level item; children reuse it.
+            const top_dest_key = try ctx.cwd.resolvePath(ctx.arena, dest_name);
             try copy_list.append(ctx.arena, .{
                 .src = src_path,
                 .dest = dest_name,
+                .dest_key = top_dest_key,
                 .kind = src_stat.kind,
+                .is_top = true,
             });
             if (src_stat.kind == .directory) {
                 if (ctx.flag_dir_style == .NoCopy) {
@@ -200,6 +225,8 @@ fn expandSources(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]const
                                 .kind = item.kind,
                                 .src = try path.joinZ(ctx.arena, &.{ src_path, item.path }),
                                 .dest = try path.joinZ(ctx.arena, &.{ dest_name, item.path }),
+                                .dest_key = try path.join(ctx.arena, &.{ top_dest_key, item.path }),
+                                .is_top = false,
                             });
                         },
                         else => {
@@ -238,20 +265,37 @@ fn checkConflicts(ctx: *Context, copy_list: []const CopyItem, src_input: [][:0]c
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
-    for (copy_list, 0..) |item_a, i| {
-        for (copy_list[i + 1 ..]) |item_b| {
-            if (try ctx.cwd.isPathSameLocation(item_a.dest, item_b.dest)) {
-                try ctx.reporter.pushError("src items have conflicting dest: ({s}) and ({s})", .{ item_a.src, item_b.src });
-            }
+    // dest_key is the dest with symlinked parents resolved, so a hash set finds
+    // duplicates in O(n) instead of resolving every pair.
+    var seen_dests = std.StringHashMap([:0]const u8).init(ctx.arena);
+    for (copy_list) |item| {
+        const seen = try seen_dests.getOrPut(item.dest_key);
+        if (seen.found_existing) {
+            try ctx.reporter.pushError("src items have conflicting dest: ({s}) and ({s})", .{ seen.value_ptr.*, item.src });
+        } else {
+            seen.value_ptr.* = item.src;
         }
     }
     if (ctx.reporter.isError()) {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
+    // Children follow their top-level item, so only top-level items need the self checks.
     for (copy_list) |item| {
-        if (try ctx.cwd.isPathSameLocation(item.src, item.dest)) {
+        if (!item.is_top) continue;
+        const src_key = try ctx.cwd.resolvePath(ctx.arena, item.src);
+        if (std.mem.eql(u8, src_key, item.dest_key)) {
             try ctx.reporter.pushError("item cannot be copied to itself: ({s})", .{item.src});
+            continue;
+        }
+        // Clobbering a dest that contains src would trash src before it is copied.
+        if (util.WorkDir.isPathInside(src_key, item.dest_key)) {
+            if (try ctx.cwd.statNoFollow(item.dest)) |dest_stat| {
+                const is_merge_dir = ctx.flag_dir_style == .Merge and dest_stat.kind == .directory and item.kind == .directory;
+                if (!is_merge_dir) {
+                    try ctx.reporter.pushError("dest contains src, clobbering dest would also remove src: ({s} > {s})", .{ item.src, item.dest });
+                }
+            }
         }
     }
 }
@@ -295,7 +339,11 @@ fn performCopies(ctx: *Context, copy_list: []const CopyItem) ![]bool {
 const CopyItem = struct {
     src: [:0]const u8,
     dest: [:0]const u8,
+    /// dest with symlinked parent dirs resolved, used to detect conflicting dests
+    dest_key: []const u8,
     kind: std.Io.File.Kind,
+    /// true for an item named on the command line, false for a walked child
+    is_top: bool,
 };
 
 inline fn copyFile(ctx: *Context, item: CopyItem) !void {
@@ -312,7 +360,11 @@ inline fn copySymLink(ctx: *Context, item: CopyItem) !void {
 
 inline fn copyDir(ctx: *Context, item: CopyItem) !void {
     util.assert(item.kind == .directory);
-    ctx.cwd.dir.createDir(ctx.io, item.dest, .default_dir) catch |err| switch (err) {
+    // Keep the src dir's group/other bits so private dirs (0700) stay private. The owner
+    // always gets rwx because the children still have to be copied into the new dir.
+    const src_stat = try ctx.cwd.stat(item.src) orelse return error.FileNotFound;
+    const dir_mode = src_stat.permissions.toMode() | 0o700;
+    ctx.cwd.dir.createDir(ctx.io, item.dest, .fromMode(dir_mode)) catch |err| switch (err) {
         error.PathAlreadyExists => {
             if (ctx.flag_dir_style != .Merge) {
                 return err;
@@ -431,8 +483,9 @@ pub fn undoCopy(ctx: *Context) !void {
             preflight_ok = false;
         }
         if (clobber_info.hasClobber()) {
+            // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
             if (std.fs.path.dirname(file.dest_path)) |parent| {
-                const parent_stat = try ctx.cwd.statNoFollow(parent);
+                const parent_stat = try ctx.cwd.stat(parent);
                 if (parent_stat == null or parent_stat.?.kind != .directory) {
                     try ctx.reporter.pushError("undo failed: clobber restore parent missing: ({s})", .{parent});
                     preflight_ok = false;
@@ -444,13 +497,13 @@ pub fn undoCopy(ctx: *Context) !void {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
-    // Step 1: Delete copied files and symlinks.
+    // Step 1: Trash copied files and symlinks. Trash rather than delete: the user may
+    // have edited the copy since, and undo must never destroy data.
     for (files) |file| {
         if (file.kind == .file or file.kind == .sym_link) {
-            ctx.cwd.dir.deleteFile(ctx.io, file.dest_path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
+            const dest_stat = try ctx.cwd.statNoFollow(file.dest_path) orelse continue;
+            const trash_path = try ctx.cwd.trash(ctx.arena, file.dest_path, dest_stat.kind);
+            if (!ctx.flag_silent) util.log("trashed: {s} > $trash/{s}", .{ file.dest_path, path.basename(trash_path) });
         }
     }
 
