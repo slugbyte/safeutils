@@ -326,6 +326,30 @@ pub fn isPathSameLocation(self: WorkDir, path_a: []const u8, path_b: []const u8)
     return std.mem.eql(u8, resolve_a, resolve_b);
 }
 
+/// `path` made absolute against self.dir with its parent dir's symlinks resolved
+/// (same resolution as isPathSameLocation). The last component is not followed.
+pub fn resolvePath(self: WorkDir, arena: Allocator, path: []const u8) ![]const u8 {
+    var cwd_path_buffer: util.FilepathBuffer = undefined;
+    const cwd_path = try self.realpathDir(&cwd_path_buffer);
+    return self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path }));
+}
+
+/// true when `path` is strictly below `dir` (lexical, component boundary)
+pub fn isPathInside(path: []const u8, dir: []const u8) bool {
+    const dir_trimmed = std.mem.trimEnd(u8, dir, "/");
+    if (path.len <= dir_trimmed.len) return false;
+    if (!std.mem.startsWith(u8, path, dir_trimmed)) return false;
+    return path[dir_trimmed.len] == '/';
+}
+
+test "isPathInside" {
+    try std.testing.expect(isPathInside("/a/b", "/a"));
+    try std.testing.expect(isPathInside("/a/b/c", "/a/"));
+    try std.testing.expect(!isPathInside("/a", "/a"));
+    try std.testing.expect(!isPathInside("/ab", "/a"));
+    try std.testing.expect(isPathInside("/a", "/"));
+}
+
 /// `absolute_path` with its parent dir's symlinks resolved, or unchanged when
 /// the parent dir doesn't exist
 fn resolveParent(self: WorkDir, arena: Allocator, absolute_path: []const u8) ![]const u8 {

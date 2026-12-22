@@ -108,8 +108,12 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
+            // A case-only rename on a case-insensitive fs: dest "exists" but is src itself,
+            // so skip the clobber checks; clobbering would trash src.
+            const case_only = try isCaseOnlyRename(&ctx, src_path, dest_path);
+
             // CHECK DEST AND CLOBBER
-            if (try ctx.cwd.statNoFollow(dest_path)) |dest_stat| {
+            if (case_only) {} else if (try ctx.cwd.statNoFollow(dest_path)) |dest_stat| {
                 const is_parent = try checkDest(&ctx, dest_path, dest_stat, false);
                 if (ctx.reporter.isError() or ctx.reporter.isWarning()) {
                     return ctx.reporter.EXIT_WITH_REPORT(1);
@@ -127,6 +131,8 @@ pub fn main(init: std.process.Init) !void {
             // CHECK SAME LOCATION
             if (try ctx.cwd.isPathSameLocation(src_path, same_location_dest_path)) {
                 try ctx.reporter.pushError("src and dest cannot be same location: ({s} == {s})", .{ src_path, same_location_dest_path });
+            } else if (!case_only) {
+                try checkMovePair(&ctx, src_path, same_location_dest_path);
             }
 
             if (ctx.reporter.isError() or ctx.reporter.isWarning()) {
@@ -174,14 +180,26 @@ pub fn main(init: std.process.Init) !void {
             }
 
             { // CHECK REAL DEST PATHS ARE VALID
+                // Two srcs with the same basename would land on the same dest: the second
+                // would clobber the first, so refuse before anything moves.
+                var seen_dest_paths = std.StringHashMap([]const u8).init(arena);
                 for (src_path_list) |src_path| {
                     const real_dest_path = try util.fmt(arena, "{s}{s}", .{ dest_path, basename(src_path) });
+                    const resolved_dest = try ctx.cwd.resolvePath(arena, real_dest_path);
+                    const seen = try seen_dest_paths.getOrPut(resolved_dest);
+                    if (seen.found_existing) {
+                        try ctx.reporter.pushError("src paths have the same dest: ({s}) and ({s}) both move to ({s})", .{ seen.value_ptr.*, src_path, real_dest_path });
+                        continue;
+                    }
+                    seen.value_ptr.* = src_path;
 
                     if (try ctx.cwd.statNoFollow(real_dest_path)) |real_dest_stat| {
                         _ = try checkDest(&ctx, real_dest_path, real_dest_stat, true);
                     }
                     if (try ctx.cwd.isPathSameLocation(src_path, real_dest_path)) {
                         try ctx.reporter.pushError("src and dest cannot be same location: ({s} == {s})", .{ src_path, real_dest_path });
+                    } else {
+                        try checkMovePair(&ctx, src_path, real_dest_path);
                     }
                 }
                 if (ctx.reporter.isError() or ctx.reporter.isWarning()) {
@@ -202,6 +220,44 @@ pub fn main(init: std.process.Init) !void {
 
     const status: u8 = if (ctx.reporter.isError()) 1 else 0;
     ctx.reporter.EXIT_WITH_REPORT(status);
+}
+
+/// Push errors for src/dest pairs where clobbering dest would destroy src, or where
+/// src would move into itself. Called after the same-location check.
+fn checkMovePair(ctx: *Context, src_path: []const u8, real_dest_path: []const u8) !void {
+    const src_resolved = try ctx.cwd.resolvePath(ctx.arena, src_path);
+    const dest_resolved = try ctx.cwd.resolvePath(ctx.arena, real_dest_path);
+    if (WorkDir.isPathInside(dest_resolved, src_resolved)) {
+        try ctx.reporter.pushError("cannot move a directory into itself: ({s} > {s})", .{ src_path, real_dest_path });
+    }
+    if (WorkDir.isPathInside(src_resolved, dest_resolved)) {
+        try ctx.reporter.pushError("dest contains src, clobbering dest would also remove src: ({s} > {s})", .{ src_path, real_dest_path });
+    }
+    if (ctx.flag_clobber_style == .Backup) {
+        const backup_resolved = try util.fmt(ctx.arena, "{s}.backup~", .{dest_resolved});
+        if (std.mem.eql(u8, src_resolved, backup_resolved)) {
+            try ctx.reporter.pushError("src is dest's backup path, backing up dest would trash src: ({s})", .{src_path});
+        }
+    }
+    // A hard link (or the same file reached through another spelling) is the same file
+    // under another name: clobbering dest would destroy src.
+    const src_stat = try ctx.cwd.statNoFollow(src_path) orelse return;
+    const dest_stat = try ctx.cwd.statNoFollow(real_dest_path) orelse return;
+    if (src_stat.inode == dest_stat.inode and src_stat.kind == dest_stat.kind) {
+        try ctx.reporter.pushError("src and dest are the same file: ({s} == {s})", .{ src_path, real_dest_path });
+    }
+}
+
+/// true when dest names src itself with different letter case, which happens on
+/// case-insensitive filesystems (macOS default). The rename must then skip clobbering.
+fn isCaseOnlyRename(ctx: *Context, src_path: []const u8, real_dest_path: []const u8) !bool {
+    const src_stat = try ctx.cwd.statNoFollow(src_path) orelse return false;
+    const dest_stat = try ctx.cwd.statNoFollow(real_dest_path) orelse return false;
+    if (src_stat.inode != dest_stat.inode) return false;
+    const src_resolved = try ctx.cwd.resolvePath(ctx.arena, src_path);
+    const dest_resolved = try ctx.cwd.resolvePath(ctx.arena, real_dest_path);
+    if (std.mem.eql(u8, src_resolved, dest_resolved)) return false;
+    return std.ascii.eqlIgnoreCase(src_resolved, dest_resolved);
 }
 
 // returns true if dest is a valid parent directory
@@ -278,7 +334,8 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
         .clobber_backup_trashinfo_path = "",
     };
 
-    if (try ctx.cwd.statNoFollow(real_dest_path)) |dest_stat| {
+    const case_only = try isCaseOnlyRename(ctx, src_path, real_dest_path);
+    if (case_only) {} else if (try ctx.cwd.statNoFollow(real_dest_path)) |dest_stat| {
         switch (ctx.flag_clobber_style) {
             .NoClobber => ctx.reporter.PANIC_WITH_REPORT("NoClobber should be unreachable", .{}),
             .Trash => {
@@ -338,7 +395,7 @@ pub fn undoMove(ctx: *Context) !void {
             try ctx.reporter.pushError("undo failed: dest file missing: ({s})", .{file.dest_path});
             preflight_ok = false;
         }
-        if (try ctx.cwd.statNoFollow(file.src_path) != null) {
+        if (try ctx.cwd.statNoFollow(file.src_path) != null and !try isCaseOnlyRename(ctx, file.dest_path, file.src_path)) {
             try ctx.reporter.pushError("undo failed: original path already exists: ({s})", .{file.src_path});
             preflight_ok = false;
         }
@@ -353,8 +410,9 @@ pub fn undoMove(ctx: *Context) !void {
             try ctx.reporter.pushError("undo failed: clobber path missing: ({s})", .{missing});
             preflight_ok = false;
         }
+        // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
         if (dirname(file.src_path)) |parent| {
-            const parent_stat = try ctx.cwd.statNoFollow(parent);
+            const parent_stat = try ctx.cwd.stat(parent);
             if (parent_stat == null or parent_stat.?.kind != .directory) {
                 try ctx.reporter.pushError("undo failed: parent directory missing: ({s})", .{parent});
                 preflight_ok = false;
@@ -362,7 +420,7 @@ pub fn undoMove(ctx: *Context) !void {
         }
         if (clobber.hasClobber()) {
             if (dirname(file.dest_path)) |parent| {
-                const parent_stat = try ctx.cwd.statNoFollow(parent);
+                const parent_stat = try ctx.cwd.stat(parent);
                 if (parent_stat == null or parent_stat.?.kind != .directory) {
                     try ctx.reporter.pushError("undo failed: clobber restore parent missing: ({s})", .{parent});
                     preflight_ok = false;
@@ -374,8 +432,12 @@ pub fn undoMove(ctx: *Context) !void {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
-    // Execute: move dest back to src, then reverse clobber.
-    for (files) |file| {
+    // Execute: move dest back to src, then reverse clobber. Restore in reverse order
+    // so a later item that touched an earlier item's path is undone first.
+    var index = files.len;
+    while (index > 0) {
+        index -= 1;
+        const file = files[index];
         try ctx.cwd.move(file.dest_path, file.src_path);
         const clobber = ClobberInfo{
             .clobber_trash_path = file.clobber_trash_path,

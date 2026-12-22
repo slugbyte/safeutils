@@ -704,3 +704,98 @@ test "move refuses a dest that is the src through a symlinked dir" {
     defer testing.allocator.free(content);
     try testing.expectEqualStrings("precious", content);
 }
+
+// ============================================================================
+// Safety: refuse moves that would clobber src itself
+// ============================================================================
+test "multi-source with duplicate basenames moves nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.createDirPath(io, "d");
+    try util.writeFile(tmp.dir, "a/x", "from a");
+    try util.writeFile(tmp.dir, "b/x", "from b");
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-t", "a/x", "b/x", "d/" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "same dest") != null);
+    try testing.expect(util.fileExists(tmp.dir, "a/x"));
+    try testing.expect(util.fileExists(tmp.dir, "b/x"));
+    try testing.expect(!util.fileExists(tmp.dir, "d/x"));
+}
+
+test "trash clobber refuses when dest contains src" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a/b");
+    try util.writeFile(tmp.dir, "a/b/f", "keep me");
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-t", "a/b/f", "a" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "dest contains src") != null);
+    try testing.expect(util.fileExists(tmp.dir, "a/b/f"));
+}
+
+test "backup clobber refuses when src is the dest backup path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "b", "dest");
+    try util.writeFile(tmp.dir, "b.backup~", "src");
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-b", "b.backup~", "b" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "backup path") != null);
+    const src_content = try util.readFile(tmp.dir, "b.backup~");
+    defer testing.allocator.free(src_content);
+    try testing.expectEqualStrings("src", src_content);
+}
+
+test "hard linked dest is refused as the same file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "a.txt", "linked");
+    try tmp.dir.hardLink("a.txt", tmp.dir, "b.txt", io, .{});
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-t", "a.txt", "b.txt" });
+    defer result.deinit();
+
+    try testing.expect(result.code != null and result.code.? != 0);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "same file") != null);
+    try testing.expect(util.fileExists(tmp.dir, "a.txt"));
+}
+
+test "case-only rename on a case-insensitive fs renames without clobbering" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try util.writeFile(tmp.dir, "notes.txt", "case");
+    // Skip on case-sensitive filesystems, where Notes.txt is a different path.
+    if (!util.fileExists(tmp.dir, "NOTES.txt")) return error.SkipZigTest;
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-t", "notes.txt", "Notes.txt" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "trashed") == null);
+
+    var buffer: [256]u8 = undefined;
+    var iter = tmp.dir.iterate();
+    var found_name: []const u8 = "";
+    while (try iter.next(io)) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.name, "notes.txt")) {
+            @memcpy(buffer[0..entry.name.len], entry.name);
+            found_name = buffer[0..entry.name.len];
+        }
+    }
+    try testing.expectEqualStrings("Notes.txt", found_name);
+}
