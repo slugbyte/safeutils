@@ -68,6 +68,9 @@ fn sandboxPath() []const u8 {
 /// Point HOME, XDG and (on macOS) the trash dir at the shared sandbox.
 pub fn applySandboxEnv(env_map: *std.process.Environ.Map) void {
     const sandbox = sandboxPath();
+    // An exported info dir would win over the sandboxed trash dir, and the --prune
+    // tests would then delete the developer's real .trashinfo files.
+    _ = env_map.orderedRemove("SAFEUTILS_TRASH_INFO_DIR");
     const SandboxVar = struct { key: []const u8, sub_path: []const u8 };
     const vars = [_]SandboxVar{
         .{ .key = "HOME", .sub_path = "" },
