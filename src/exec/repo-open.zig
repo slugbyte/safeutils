@@ -215,6 +215,9 @@ fn parseSelectedRemote(ctx: *Context, remote: RemoteEntry) !RepoRemote {
     };
 }
 
+/// what `jj git remote list` prints between a remote's fetch url and its push url
+const JJ_PUSH_URL_PREFIX = " (push: ";
+
 fn listRemotes(ctx: *Context, repo_kind: RepoKind) ![]RemoteEntry {
     var remote_list = std.ArrayList(RemoteEntry).empty;
 
@@ -236,7 +239,11 @@ fn listRemotes(ctx: *Context, repo_kind: RepoKind) ![]RemoteEntry {
                     ctx.reporter.EXIT_WITH_REPORT(1);
                 };
                 const name = line[0..split_index];
-                const url = util.trim(line[split_index + 1 ..]);
+                // jj appends " (push: <url>)" when the push url differs. Keep only the fetch
+                // url: the push url may hold a token that must not reach the browser.
+                const urls = line[split_index + 1 ..];
+                const fetch_end = std.mem.indexOf(u8, urls, JJ_PUSH_URL_PREFIX) orelse urls.len;
+                const url = util.trim(urls[0..fetch_end]);
                 try remote_list.append(ctx.arena, .{
                     .name = name,
                     .url = url,

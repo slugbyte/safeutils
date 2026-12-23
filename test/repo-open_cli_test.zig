@@ -219,3 +219,22 @@ test "git repo is detected from a subdirectory by walking up parents" {
     try testing.expectEqual(@as(?u8, 0), result.code);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils/tree/main") != null);
 }
+
+test "jj remote with a separate push URL uses only the fetch URL" {
+    try ensureCommandExists("jj");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try runCommand(tmp.dir, &.{ "jj", "git", "init", "." });
+    try runCommand(tmp.dir, &.{ "jj", "git", "remote", "add", "origin", "https://github.com/slugbyte/safeutils.git" });
+    try runCommand(tmp.dir, &.{ "jj", "git", "remote", "set-url", "origin", "https://github.com/slugbyte/safeutils.git", "--push", "https://user:SECRET@github.com/slugbyte/safeutils.git" });
+
+    const result = runRepoOpen(tmp.dir, &.{"-p"});
+    defer result.deinit();
+
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils\n") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "push") == null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "SECRET") == null);
+}
