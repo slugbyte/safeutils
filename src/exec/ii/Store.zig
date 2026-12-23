@@ -111,14 +111,6 @@ pub const Installed = struct {
         }
         return false;
     }
-
-    /// true when any build of this name installed to `to`
-    pub fn records(self: Installed, to: []const u8) bool {
-        for (self.history) |build| {
-            if (build.indexOf(to) != null) return true;
-        }
-        return false;
-    }
 };
 
 /// installed.zon as it was with .spec = 1: one file per build, in `bin_dir`
@@ -336,13 +328,27 @@ pub fn remove(self: *Store, name: []const u8) void {
     }
 }
 
-/// the name, other than `name`, that has a build installed to `to`
+/// The name, other than `name`, that has a build installed to `to`, inside it, or around
+/// it. Nested destinations count: each install would make the other's directory foreign.
 pub fn otherOwner(self: *Store, name: []const u8, to: []const u8) ?[]const u8 {
     for (self.entries.items) |entry| {
         if (std.mem.eql(u8, entry.name, name)) continue;
-        if (entry.records(to)) return entry.name;
+        for (entry.history) |build| {
+            for (build.installs) |install| {
+                if (pathsOverlap(install.to, to)) return entry.name;
+            }
+        }
     }
     return null;
+}
+
+/// True when one path is the other or inside it. ASCII case is ignored,
+/// because the default macOS volume treats `Foo.app` and `foo.app` as one.
+pub fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    const short = if (a.len <= b.len) a else b;
+    const long = if (a.len <= b.len) b else a;
+    if (!std.ascii.startsWithIgnoreCase(long, short)) return false;
+    return long.len == short.len or long[short.len] == '/';
 }
 
 /// where a build's installs are kept

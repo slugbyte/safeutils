@@ -346,15 +346,6 @@ fn splitDestination(text: []const u8) Destination {
     };
 }
 
-/// True when one path is the other or inside it. ASCII case is ignored,
-/// because the default macOS volume treats `Foo.app` and `foo.app` as one.
-fn pathsOverlap(a: []const u8, b: []const u8) bool {
-    const short = if (a.len <= b.len) a else b;
-    const long = if (a.len <= b.len) b else a;
-    if (!std.ascii.startsWithIgnoreCase(long, short)) return false;
-    return long.len == short.len or long[short.len] == '/';
-}
-
 /// Check a target's .install list, every OS's list on any host, so a mistake
 /// in the other OS's list is found here and not on that machine. Pushes an
 /// error per problem and returns false when there was one.
@@ -425,13 +416,13 @@ fn checkInstallConfig(ctx: *Context, config_path: []const u8, config: TargetConf
                 try ctx.reporter.pushError("{s}: target {s}: .install.{t} destination '{s}': {{{t}}} is not defined on {t}", .{ config_path, name, list.os, destination, template, list.os });
                 ok = false;
             }
-            if (pathsOverlap(destination, bin_destination)) {
+            if (Store.pathsOverlap(destination, bin_destination)) {
                 try ctx.reporter.pushError("{s}: target {s}: .install.{t} destination '{s}' overlaps the bin, which ii always installs", .{ config_path, name, list.os, destination });
                 ok = false;
             }
             for (list.pairs[0..index]) |earlier| {
                 if (destinationProblem(earlier[1]) != null) continue;
-                if (pathsOverlap(destination, earlier[1])) {
+                if (Store.pathsOverlap(destination, earlier[1])) {
                     try ctx.reporter.pushError("{s}: target {s}: .install.{t} destinations '{s}' and '{s}' overlap", .{ config_path, name, list.os, earlier[1], destination });
                     ok = false;
                 }
@@ -1023,8 +1014,12 @@ fn buildEnv(ctx: *Context, target: Target, stamp: Stamp) !std.process.Environ.Ma
 /// with `capture_stdout` the command's stdout is returned instead of shown
 fn runStep(ctx: *Context, project: Project, target: Target, stamp: Stamp, label: []const u8, argv: []const []const u8, capture_stdout: bool) ![]const u8 {
     var environ_map = try buildEnv(ctx, target, stamp);
-    if (project.cargo_target_dir) |dir| {
-        if (environ_map.get("CARGO_TARGET_DIR") == null) try environ_map.put("CARGO_TARGET_DIR", dir);
+    // Only .rust: ii asks cargo where that binary is. A .cmd that runs cargo itself has a
+    // fixed .out, so moving its target dir would make ii look in the wrong place.
+    if (target.config.lang == .rust) {
+        if (project.cargo_target_dir) |dir| {
+            if (environ_map.get("CARGO_TARGET_DIR") == null) try environ_map.put("CARGO_TARGET_DIR", dir);
+        }
     }
     if (!ctx.flag_silent) util.log("{s} ({s}): {s}", .{ target.name, label, try joinArgv(ctx.arena, argv) });
 
@@ -1284,7 +1279,7 @@ fn planInstalls(ctx: *Context, target: Target) ![]const Planned {
         // Templates can resolve into each other (a bin dir inside the data
         // dir), which the check on the template text can't see.
         for (planned[0..index]) |earlier| {
-            if (pathsOverlap(earlier.to, to)) {
+            if (Store.pathsOverlap(earlier.to, to)) {
                 return fail(ctx, "{s}: .install destinations {s} and {s} overlap", .{ target.name, earlier.to, to });
             }
         }
@@ -1683,7 +1678,9 @@ fn applyBuild(ctx: *Context, store: *Store, name: []const u8, new: Store.Build, 
     // by an interrupted run is still cleaned up by the next.
     for (known.history) |build| {
         for (build.installs) |install| {
-            if (new.indexOf(install.to) != null) continue;
+            // Overlap, not equality: a path inside or around a new destination (or the
+            // same one in another letter case) holds what was just placed.
+            if (overlapsInstalls(new, install.to)) continue;
             const state = destState(ctx, store, known, install.to) catch |err| switch (err) {
                 // Reported already, the install itself is complete.
                 error.Failed => continue,
@@ -1704,6 +1701,14 @@ fn applyBuild(ctx: *Context, store: *Store, name: []const u8, new: Store.Build, 
     }
 }
 
+/// true when `path` is, contains, or is inside one of the build's destinations
+fn overlapsInstalls(build: Store.Build, path: []const u8) bool {
+    for (build.installs) |install| {
+        if (Store.pathsOverlap(install.to, path)) return true;
+    }
+    return false;
+}
+
 /// copy a stored build to its destinations and record it in installed.zon
 fn installBuild(ctx: *Context, store: *Store, name: []const u8, build: Store.Build) !void {
     const arena = ctx.arena;
@@ -1719,7 +1724,15 @@ fn installBuild(ctx: *Context, store: *Store, name: []const u8, build: Store.Bui
     var history: std.ArrayList(Store.Build) = .empty;
     if (previous) |entry| try history.appendSlice(arena, entry.history);
     const from: ?Store.Build = if (history.items.len > 0) history.items[history.items.len - 1] else null;
-    const same_as_current = if (from) |current| std.mem.eql(u8, current.id, build.id) and current.sameDestinations(build) else false;
+    // The owner counts too: --force with an identical build must still take the name over,
+    // or a repo that was moved stays locked out of its own install.
+    const same_as_current = if (from) |current|
+        std.mem.eql(u8, current.id, build.id) and
+            std.mem.eql(u8, current.repo, build.repo) and
+            std.mem.eql(u8, current.target, build.target) and
+            current.sameDestinations(build)
+    else
+        false;
     if (!same_as_current) try history.append(arena, build);
     try store.put(.{ .name = name, .history = history.items });
     try saveStore(ctx, store);
@@ -1871,11 +1884,16 @@ fn tagConfig(ctx: *Context, root: []const u8, name: []const u8) !?TargetConfig {
     return null;
 }
 
-/// remove a temporary worktree, ignoring errors
+/// Remove a temporary worktree, ignoring errors. Never `git worktree prune`: that
+/// also drops the user's own worktrees whose dir is missing right now (an unmounted
+/// drive), along with their index and detached commits.
 fn removeWorktree(ctx: *Context, root: []const u8, worktree: []const u8) void {
-    _ = runCapture(ctx, &.{ "git", "-C", root, "worktree", "remove", "--force", worktree }) catch {};
+    // Forced twice so a leftover that got locked is removed too.
+    const argv = [_][]const u8{ "git", "-C", root, "worktree", "remove", "--force", "--force", worktree };
+    _ = runCapture(ctx, &argv) catch {};
     Io.Dir.cwd().deleteTree(ctx.io, worktree) catch {};
-    _ = runCapture(ctx, &.{ "git", "-C", root, "worktree", "prune" }) catch {};
+    // Again: once the dir is gone, this drops the registration the first try could not.
+    _ = runCapture(ctx, &argv) catch {};
 }
 
 /// delete stored builds no longer in the history. a failure is only a warning

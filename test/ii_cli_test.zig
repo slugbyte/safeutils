@@ -2305,3 +2305,163 @@ test "a first install that fails halfway removes what it created and records not
     try expectSuccess(list);
     try expectContains(list.stderr, "nothing installed by ii");
 }
+
+test "--install leaves the user's own worktree alone while its dir is missing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{});
+
+    // A worktree on a drive that is unmounted during the install.
+    try runCommand(tmp.dir, &.{ "git", "worktree", "add", "-q", "--detach", "elsewhere/wt" });
+    try tmp.dir.rename("elsewhere", tmp.dir, "out/unmounted", io);
+    // No stored build to reuse, so --install has to make its own worktree.
+    try tmp.dir.deleteTree(io, "store");
+    try tmp.dir.deleteFile(io, "bin/tool");
+    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+
+    try tmp.dir.rename("out/unmounted", tmp.dir, "elsewhere", io);
+    try runCommand(tmp.dir, &.{ "git", "-C", "elsewhere/wt", "status" });
+}
+
+test "--install replaces a leftover registration of its own worktree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupToolRepo(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{});
+
+    // What a crashed run leaves: git knows the worktree, but its dir is gone.
+    try runCommand(tmp.dir, &.{ "git", "worktree", "add", "-q", "--detach", "store/worktrees/tool-v0.1.0" });
+    try tmp.dir.deleteTree(io, "store");
+    try tmp.dir.deleteFile(io, "bin/tool");
+    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+}
+
+test "--install does not move the cargo target dir of a .cmd target" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try initGitRepo(tmp.dir);
+    // Writes where a script that wraps cargo would.
+    try util.writeFile(tmp.dir, "build.sh",
+        \\dir="${CARGO_TARGET_DIR:-out}"
+        \\mkdir -p "$dir"
+        \\printf '#!/bin/sh\necho "%s %s release"\n' "$1" "$II_VERSION" > "$dir/$1"
+        \\chmod +x "$dir/$1"
+        \\
+    );
+    try writeConfig(tmp.dir, tool_config);
+    try commitAll(tmp.dir);
+    try expectReleased(iso, tmp.dir, &.{});
+    try tmp.dir.deleteTree(io, "store");
+    try tmp.dir.deleteFile(io, "bin/tool");
+
+    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+    try testing.expect(!util.dirExists(tmp.dir, "target"));
+}
+
+/// bin/<target> and share/demo with two plain files, all stamped with the version
+const share_script =
+    \\prefix=$1
+    \\mkdir -p "$prefix/bin" "$prefix/share/demo"
+    \\printf 'bin %s\n' "$II_VERSION" > "$prefix/bin/$II_TARGET"
+    \\printf 'same\n' > "$prefix/share/demo/a.css"
+    \\printf 'b %s\n' "$II_VERSION" > "$prefix/share/demo/b.css"
+    \\
+;
+
+test "a destination that moves into or around an old one keeps every new file" {
+    const Case = struct { before: []const u8, after: []const u8 };
+    // a.css is the same in every build, so the old destination still looks like ii's own.
+    const cases = [_]Case{
+        .{
+            .before = appTargets("app", ".{ \"share/demo/a.css\", \"{data}/demo/a.css\" },"),
+            .after = appTargets("app", ".{ \"share/demo\", \"{data}/demo\" },"),
+        },
+        .{
+            .before = appTargets("app", ".{ \"share/demo\", \"{data}/demo\" },"),
+            .after = appTargets("app", ".{ \"share/demo/a.css\", \"{data}/demo/a.css\" }, .{ \"share/demo/b.css\", \"{data}/demo/b.css\" },"),
+        },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const iso = try Isolated.init(tmp.dir);
+        defer iso.deinit();
+        try setupAppRepo(tmp.dir, case.before, share_script);
+        try expectAppReleased(iso, tmp.dir, &.{});
+
+        try writeConfig(tmp.dir, case.after);
+        try commitAll(tmp.dir);
+        try expectAppReleased(iso, tmp.dir, &.{"--trash"});
+        try expectFileContent(tmp.dir, data_dir ++ "/demo/a.css", "same\n");
+        try expectFileContent(tmp.dir, data_dir ++ "/demo/b.css", "b 0.1.1\n");
+    }
+}
+
+test "--force hands an identical build over to a repo that moved" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try tmp.dir.createDirPath(io, "before");
+    {
+        var repo = try tmp.dir.openDir(io, "before", .{});
+        defer repo.close(io);
+        try setupToolRepo(repo);
+        try expectReleased(iso, repo, &.{});
+    }
+
+    try tmp.dir.rename("before", tmp.dir, "after", io);
+    var moved = try tmp.dir.openDir(io, "after", .{});
+    defer moved.close(io);
+    const refused = iso.run(moved, &.{ "tool", "--install" });
+    defer refused.deinit();
+    try testing.expectEqual(@as(?u8, 1), refused.code);
+    try expectContains(refused.stderr, "use --force to replace it");
+
+    const forced = iso.run(moved, &.{ "tool", "--install", "--force" });
+    defer forced.deinit();
+    try expectSuccess(forced);
+    const owned = iso.run(moved, &.{ "tool", "--install" });
+    defer owned.deinit();
+    try expectSuccess(owned);
+    try expectReleased(iso, moved, &.{});
+}
+
+test "a destination inside or around another name's is refused" {
+    const app_dir_pair = ".{ \"share/demo\", \"{data}/demo\" },";
+    const other_file_pair = ".{ \"share/demo/a.css\", \"{data}/demo/a.css\" },";
+    const both = ".{ .{ .name = \"app\", .lang = .zig, .release = .{}, .@\"test\" = .{}, .install = .{ .macos = .{ " ++ app_dir_pair ++
+        " }, .linux = .{ " ++ app_dir_pair ++ " } } }, .{ .name = \"other\", .lang = .zig, .release = .{}, .@\"test\" = .{}, .install = .{ .macos = .{ " ++
+        other_file_pair ++ " }, .linux = .{ " ++ other_file_pair ++ " } } } }";
+    const orders = [_][2][]const u8{ .{ "app", "other" }, .{ "other", "app" } };
+    for (orders) |order| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const iso = try Isolated.init(tmp.dir);
+        defer iso.deinit();
+        try setupAppRepo(tmp.dir, both, share_script);
+        const first = try releaseApp(iso, tmp.dir, order[0], &.{});
+        defer first.deinit();
+        try expectSuccess(first);
+
+        const refused = try releaseApp(iso, tmp.dir, order[1], &.{"--trash"});
+        defer refused.deinit();
+        try testing.expectEqual(@as(?u8, 1), refused.code);
+        try expectContains(refused.stderr, "is installed by");
+        try expectFileContent(tmp.dir, data_dir ++ "/demo/a.css", "same\n");
+    }
+}
