@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
@@ -793,4 +794,29 @@ test "a copy that fails after clobbering says where the old dest went" {
     try testing.expectEqual(@as(?u8, 1), result.code);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "trashed: $trash/dest") != null);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "copy failed, AccessDenied: (src)") != null);
+}
+
+test "macOS: srcs that differ only by letter case are refused before anything is copied" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try util.expectRefused(runCopyIsolated, &.{
+        .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
+    });
+}
+
+test "copy undo refuses when another item took the name of the backup" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src", "dest" }) |path| try util.writeFile(tmp.dir, path, path);
+    const copy_result = runCopyIsolated(tmp.dir, &.{ "-b", "src", "dest" });
+    defer copy_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), copy_result.code);
+    // Made while the backup still exists, so it can't get the same inode.
+    try util.writeFile(tmp.dir, "other", "other");
+    try tmp.dir.rename("other", tmp.dir, "dest.backup~", io);
+
+    const undo_result = runCopyIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 1), undo_result.code);
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "replaced by a different item") != null);
+    try util.expectFile(tmp.dir, "dest", "src");
 }

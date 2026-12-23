@@ -21,6 +21,9 @@ const MoveUndoData = struct {
     clobber_backup_path: []const u8,
     clobber_backup_trash_path: []const u8,
     clobber_backup_trashinfo_path: []const u8,
+    /// see ClobberInfo
+    clobber_inode: ?u64 = null,
+    clobber_backup_trash_inode: ?u64 = null,
 };
 
 const MoveUndoLog = util.UndoLog.UndoLog(MoveUndoData);
@@ -31,7 +34,7 @@ pub const help_msg =
     \\  When moving files into a directory dest must have '/' at the end.
     \\  When moving multiple files last path must be a directory and have a '/' at the end.
     \\
-    \\  Move will not partially move src.. paths. Everything must move or nothing will move.
+    \\  All src.. paths are checked first, and nothing moves if one has a problem.
     \\
     \\  Undo:
     \\    -u --undo     Undo the most recent move operation.
@@ -160,7 +163,10 @@ pub fn main(init: std.process.Init) !void {
                 return ctx.reporter.EXIT_WITH_REPORT(1);
             }
 
-            const undo_data = try move(&ctx, src_path, dest_path);
+            const undo_data = move(&ctx, src_path, dest_path) catch |err| {
+                try ctx.reporter.pushError("move failed, {t}: ({s} > {s})", .{ err, src_path, dest_path });
+                ctx.reporter.EXIT_WITH_REPORT(1);
+            };
             MoveUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon", &.{undo_data});
         },
         else => {
@@ -207,7 +213,11 @@ pub fn main(init: std.process.Init) !void {
                 for (src_path_list) |src_path| {
                     const real_dest_path = try util.fmt(arena, "{s}{s}", .{ dest_path, basename(src_path) });
                     const resolved_dest = try ctx.cwd.resolvePath(arena, real_dest_path);
-                    const seen = try seen_dest_paths.getOrPut(resolved_dest);
+                    const seen = try seen_dest_paths.getOrPut(try WorkDir.caseFoldedKey(arena, resolved_dest));
+                    if (seen.found_existing and !std.mem.eql(u8, basename(seen.value_ptr.*), basename(src_path))) {
+                        try ctx.reporter.pushError("src names differ only by upper/lower case and may land on the same dest, move them one at a time: ({s}) and ({s})", .{ seen.value_ptr.*, src_path });
+                        continue;
+                    }
                     if (seen.found_existing) {
                         try ctx.reporter.pushError("src paths have the same dest: ({s}) and ({s}) both move to ({s})", .{ seen.value_ptr.*, src_path, real_dest_path });
                         continue;
@@ -232,7 +242,11 @@ pub fn main(init: std.process.Init) !void {
             // GO FOR IT
             var undo_list = std.ArrayList(MoveUndoData).empty;
             for (ctx.positionals[0 .. ctx.positionals.len - 1]) |src_path| {
-                const undo_data = try move(&ctx, src_path, dest_path);
+                const undo_data = move(&ctx, src_path, dest_path) catch |err| {
+                    try ctx.reporter.pushError("move failed, {t}: ({s} > {s})", .{ err, src_path, dest_path });
+                    try ctx.reporter.pushError("moved {d}/{d} files, not saved for --undo", .{ undo_list.items.len, src_path_list.len });
+                    ctx.reporter.EXIT_WITH_REPORT(1);
+                };
                 try undo_list.append(arena, undo_data);
             }
             MoveUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon", undo_list.items);
@@ -416,7 +430,7 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
                 const trash_path = try ctx.cwd.trash(ctx.arena, real_dest_path, dest_stat.kind);
                 undo.clobber_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
                 undo.clobber_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trash_path);
-                if (!ctx.flag_silent) try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ real_dest_path, basename(trash_path) });
+                undo.clobber_inode = try ctx.cwd.inodeOf(trash_path);
             },
             .Backup => {
                 const path_destinaton_backup = try util.fmtZ(ctx.arena, "{s}.backup~", .{real_dest_path});
@@ -425,10 +439,15 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
                     const trash_path = try ctx.cwd.trash(ctx.arena, path_destinaton_backup, backup_stat.kind);
                     undo.clobber_backup_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
                     undo.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trash_path);
-                    if (!ctx.flag_silent) try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ path_destinaton_backup, basename(trash_path) });
+                    undo.clobber_backup_trash_inode = try ctx.cwd.inodeOf(trash_path);
                 }
-                try ctx.cwd.movePreserve(real_dest_path, path_destinaton_backup);
-                if (!ctx.flag_silent) try ctx.reporter.pushWarning("backup created: {s}", .{path_destinaton_backup});
+                ctx.cwd.movePreserve(real_dest_path, path_destinaton_backup) catch |err| {
+                    if (undo.clobber_backup_trash_path.len > 0) {
+                        try ctx.reporter.pushError("the old backup of dest is in the trash: ({s})", .{undo.clobber_backup_trash_path});
+                    }
+                    return err;
+                };
+                undo.clobber_inode = try ctx.cwd.inodeOf(path_destinaton_backup);
             },
         }
     }
@@ -437,12 +456,39 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
         try ctx.cwd.move(src_path, real_dest_path);
     } else {
         // Anything at dest by now was not there for the checks, so never replace it.
-        try ctx.cwd.movePreserve(src_path, real_dest_path);
+        ctx.cwd.movePreserve(src_path, real_dest_path) catch |err| {
+            try putBackDest(ctx, real_dest_path, ClobberInfo.fromEntry(undo));
+            return err;
+        };
     }
     if (!ctx.flag_silent) {
+        // After the move, because a failed move puts dest back.
+        if (undo.clobber_trash_path.len > 0) {
+            try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ real_dest_path, basename(undo.clobber_trash_path) });
+        }
+        if (undo.clobber_backup_trash_path.len > 0) {
+            try ctx.reporter.pushWarning("trashed: {s}.backup~ > $trash/{s}", .{ real_dest_path, basename(undo.clobber_backup_trash_path) });
+        }
+        if (undo.clobber_backup_path.len > 0) {
+            try ctx.reporter.pushWarning("backup created: {s}.backup~", .{real_dest_path});
+        }
         util.log("{s} > {s}", .{ src_path, real_dest_path });
     }
     return undo;
+}
+
+/// After a failed move, restore the dest that was clobbered for it, or say where it is.
+fn putBackDest(ctx: *Context, dest_path: []const u8, clobber: ClobberInfo) !void {
+    if (!clobber.hasClobber()) return;
+    // A move across disks can fail while deleting src. dest is then the only full copy.
+    if (try ctx.cwd.statNoFollow(dest_path) == null) {
+        if (util.clobber_undo.execute(ctx.cwd, dest_path, clobber)) |_| {
+            try ctx.reporter.pushError("dest was put back: ({s})", .{dest_path});
+            return;
+        } else |_| {}
+    }
+    const moved_to = if (clobber.clobber_trash_path.len > 0) clobber.clobber_trash_path else clobber.clobber_backup_path;
+    try ctx.reporter.pushError("the old dest was not put back, it is at: ({s})", .{moved_to});
 }
 
 pub fn undoMove(ctx: *Context) !void {
@@ -473,15 +519,9 @@ pub fn undoMove(ctx: *Context) !void {
             try ctx.reporter.pushError("undo failed: original path already exists: ({s})", .{file.src_path});
             preflight_ok = false;
         }
-        const clobber = ClobberInfo{
-            .clobber_trash_path = file.clobber_trash_path,
-            .clobber_trashinfo_path = file.clobber_trashinfo_path,
-            .clobber_backup_path = file.clobber_backup_path,
-            .clobber_backup_trash_path = file.clobber_backup_trash_path,
-            .clobber_backup_trashinfo_path = file.clobber_backup_trashinfo_path,
-        };
-        if (try util.clobber_undo.preflight(ctx.cwd, clobber)) |missing| {
-            try ctx.reporter.pushError("undo failed: clobber path missing: ({s})", .{missing});
+        const clobber = ClobberInfo.fromEntry(file);
+        if (try util.clobber_undo.preflight(ctx.cwd, clobber)) |problem| {
+            try ctx.reporter.pushError("undo failed: clobber path {s}: ({s})", .{ problem.reason, problem.path });
             preflight_ok = false;
         }
         // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
@@ -518,13 +558,7 @@ pub fn undoMove(ctx: *Context) !void {
         } else {
             try ctx.cwd.movePreserve(file.dest_path, file.src_path);
         }
-        const clobber = ClobberInfo{
-            .clobber_trash_path = file.clobber_trash_path,
-            .clobber_trashinfo_path = file.clobber_trashinfo_path,
-            .clobber_backup_path = file.clobber_backup_path,
-            .clobber_backup_trash_path = file.clobber_backup_trash_path,
-            .clobber_backup_trashinfo_path = file.clobber_backup_trashinfo_path,
-        };
+        const clobber = ClobberInfo.fromEntry(file);
         try util.clobber_undo.execute(ctx.cwd, file.dest_path, clobber);
         if (!ctx.flag_silent) util.log("restored: {s}", .{file.src_path});
     }

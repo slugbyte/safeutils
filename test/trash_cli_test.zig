@@ -1268,3 +1268,31 @@ test "TEST: fzf restores names with spaces at the ends, newlines and non-ASCII" 
     defer result.deinit();
     for (names) |name| try util.expectFile(tmp.dir, name, name);
 }
+
+test "TEST: revert and fetch take the item out of the undo history" {
+    for ([_][]const u8{ "--revert", "--fetch" }) |flag| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for ([_][]const u8{ "a", "b", "c" }) |name| try util.writeFile(tmp.dir, name, name);
+        // The second command keeps c after b is taken out, the first is reached after it.
+        const arg_lists = [_][]const []const u8{ &.{"a"}, &.{ "b", "c" }, &.{ flag, "b" }, &.{"--undo"}, &.{"--undo"} };
+        for (arg_lists) |args| {
+            const result = runTrash(tmp.dir, args);
+            defer result.deinit();
+            try testing.expectEqual(@as(?u8, 0), result.code);
+        }
+        for ([_][]const u8{ "a", "b", "c" }) |name| try util.expectFile(tmp.dir, name, name);
+    }
+}
+
+test "TEST: a run that trashed only some files says it can't be undone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFile(tmp.dir, "good", "good");
+    const result = runTrash(tmp.dir, &.{ "good", "missing" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "not saved for --undo") != null);
+    // Every warning is printed once.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.stderr, "file not found"));
+}

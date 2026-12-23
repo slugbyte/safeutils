@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
@@ -409,7 +410,7 @@ test "help text has correct spelling" {
 
     // correct text should appear
     try testing.expect(std.mem.indexOf(u8, result.stderr, "When moving files") != null);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "Everything must move") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "paths are checked first") != null);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "clobber flags") != null);
 }
 
@@ -879,4 +880,67 @@ test "a trailing slash on a symlink src moves the link, and undo puts it back" {
     defer undo_result.deinit();
     try testing.expectEqual(@as(?u8, 0), undo_result.code);
     try util.expectFile(tmp.dir, "link/f", "f");
+}
+
+test "a move that fails after clobbering puts dest back" {
+    for ([_][]const u8{ "-t", "-b" }) |flag| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for ([_][]const u8{ "readonly/src", "dest", "dest.backup~" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+        try tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o500), .{});
+        defer tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o700), .{}) catch {};
+
+        const result = runMoveIsolated(tmp.dir, &.{ flag, "readonly/src", "dest" });
+        defer result.deinit();
+        // Root ignores the mode, and then there is nothing to test.
+        if (result.code == 0) return error.SkipZigTest;
+        try testing.expectEqual(@as(?u8, 1), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "dest was put back") != null);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "move failed, AccessDenied") != null);
+        for ([_][]const u8{ "readonly/src", "dest", "dest.backup~" }) |path| try util.expectFile(tmp.dir, path, path);
+    }
+}
+
+test "a move of several that fails halfway says how many moved" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "readonly/b", "c", "d/b" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+    try tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o500), .{});
+    defer tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o700), .{}) catch {};
+
+    const result = runMoveIsolated(tmp.dir, &.{ "-t", "a", "readonly/b", "c", "d/" });
+    defer result.deinit();
+    // Root ignores the mode, and then there is nothing to test.
+    if (result.code == 0) return error.SkipZigTest;
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "moved 1/3 files") != null);
+    try util.expectFile(tmp.dir, "d/a", "a");
+    try util.expectFile(tmp.dir, "d/b", "d/b");
+    try util.expectFile(tmp.dir, "c", "c");
+}
+
+test "undo refuses when another item took the name of the backup" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src", "dest" }) |path| try util.writeFile(tmp.dir, path, path);
+    const move_result = runMoveIsolated(tmp.dir, &.{ "-b", "src", "dest" });
+    defer move_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), move_result.code);
+    // Made while the backup still exists, so it can't get the same inode.
+    try util.writeFile(tmp.dir, "other", "other");
+    try tmp.dir.rename("other", tmp.dir, "dest.backup~", io);
+
+    const undo_result = runMoveIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 1), undo_result.code);
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "replaced by a different item") != null);
+    try util.expectFile(tmp.dir, "dest", "src");
+    try util.expectFile(tmp.dir, "dest.backup~", "other");
+}
+
+test "macOS: srcs that differ only by letter case are refused before anything moves" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try util.expectRefused(runMoveIsolated, &.{
+        .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
+        .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "-t", "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
+    });
 }

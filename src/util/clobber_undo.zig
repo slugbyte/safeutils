@@ -12,6 +12,25 @@ pub const ClobberInfo = struct {
     clobber_backup_path: []const u8 = "",
     clobber_backup_trash_path: []const u8 = "",
     clobber_backup_trashinfo_path: []const u8 = "",
+    /// inode of the item at clobber_trash_path or clobber_backup_path, so undo never puts
+    /// back a different item that later took the same name. null in entries written before
+    /// this field existed.
+    clobber_inode: ?u64 = null,
+    /// the same for clobber_backup_trash_path
+    clobber_backup_trash_inode: ?u64 = null,
+
+    /// The clobber fields of a move or copy undo entry, which stores them flat.
+    pub fn fromEntry(entry: anytype) ClobberInfo {
+        return .{
+            .clobber_trash_path = entry.clobber_trash_path,
+            .clobber_trashinfo_path = entry.clobber_trashinfo_path,
+            .clobber_backup_path = entry.clobber_backup_path,
+            .clobber_backup_trash_path = entry.clobber_backup_trash_path,
+            .clobber_backup_trashinfo_path = entry.clobber_backup_trashinfo_path,
+            .clobber_inode = entry.clobber_inode,
+            .clobber_backup_trash_inode = entry.clobber_backup_trash_inode,
+        };
+    }
 
     pub fn hasClobber(self: ClobberInfo) bool {
         return self.clobber_trash_path.len > 0 or self.clobber_backup_path.len > 0;
@@ -24,18 +43,26 @@ pub fn trashinfoPathFor(allocator: Allocator, cwd: WorkDir, trash_path: []const 
     return cwd.trashinfoPathAt(allocator, trash_paths, trash_path);
 }
 
-/// Check that every non-empty clobber path still exists on the filesystem.
-/// Returns the first missing path, or null if all are present.
-pub fn preflight(cwd: WorkDir, info: ClobberInfo) !?[]const u8 {
-    const paths = [_][]const u8{
-        info.clobber_trash_path,
-        info.clobber_backup_path,
-        info.clobber_backup_trash_path,
+pub const Problem = struct {
+    path: []const u8,
+    /// completes "undo failed: clobber path .."
+    reason: []const u8,
+};
+
+/// Check that every non-empty clobber path still holds the item that was put there.
+/// Returns the first problem, or null if undo can go ahead.
+pub fn preflight(cwd: WorkDir, info: ClobberInfo) !?Problem {
+    const Item = struct { path: []const u8, inode: ?u64 };
+    const items = [_]Item{
+        .{ .path = info.clobber_trash_path, .inode = info.clobber_inode },
+        .{ .path = info.clobber_backup_path, .inode = info.clobber_inode },
+        .{ .path = info.clobber_backup_trash_path, .inode = info.clobber_backup_trash_inode },
     };
-    for (paths) |p| {
-        if (p.len > 0) {
-            if (try cwd.statNoFollow(p) == null) return p;
-        }
+    for (items) |item| {
+        if (item.path.len == 0) continue;
+        const inode = try cwd.inodeOf(item.path) orelse return .{ .path = item.path, .reason = "missing" };
+        const expected = item.inode orelse continue;
+        if (inode != expected) return .{ .path = item.path, .reason = "was replaced by a different item" };
     }
     return null;
 }

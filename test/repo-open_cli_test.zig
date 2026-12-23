@@ -97,7 +97,7 @@ test "git default opens current branch URL" {
     defer result.deinit();
 
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils/tree/main") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "https://github.com/slugbyte/safeutils/tree/main") != null);
 }
 
 test "git detached head falls back to commit URL" {
@@ -119,7 +119,7 @@ test "git detached head falls back to commit URL" {
     try testing.expectEqual(@as(?u8, 0), result.code);
     const expected = try std.fmt.allocPrint(testing.allocator, "https://github.com/slugbyte/safeutils/commit/{s}", .{commit});
     defer testing.allocator.free(expected);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, expected) != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, expected) != null);
 }
 
 test "branch flag uses provider-specific branch URL and encoding" {
@@ -134,7 +134,7 @@ test "branch flag uses provider-specific branch URL and encoding" {
     defer result.deinit();
 
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://gitlab.com/group/project/-/tree/feature%2Fhello%20world") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "https://gitlab.com/group/project/-/tree/feature%2Fhello%20world") != null);
 }
 
 test "branch and commit flags conflict" {
@@ -178,7 +178,7 @@ test "remote override chooses supported remote" {
     defer result.deinit();
 
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://codeberg.org/slugbyte/safeutils/src/branch/main") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "https://codeberg.org/slugbyte/safeutils/src/branch/main") != null);
 }
 
 test "jj defaults to repo root unless ref flag is provided" {
@@ -193,13 +193,13 @@ test "jj defaults to repo root unless ref flag is provided" {
     const root_result = runRepoOpen(tmp.dir, &.{"-p"});
     defer root_result.deinit();
     try testing.expectEqual(@as(?u8, 0), root_result.code);
-    try testing.expect(std.mem.indexOf(u8, root_result.stderr, "https://github.com/slugbyte/safeutils") != null);
-    try testing.expect(std.mem.indexOf(u8, root_result.stderr, "/tree/") == null);
+    try testing.expect(std.mem.indexOf(u8, root_result.stdout, "https://github.com/slugbyte/safeutils") != null);
+    try testing.expect(std.mem.indexOf(u8, root_result.stdout, "/tree/") == null);
 
     const branch_result = runRepoOpen(tmp.dir, &.{ "-p", "-b", "my/branch" });
     defer branch_result.deinit();
     try testing.expectEqual(@as(?u8, 0), branch_result.code);
-    try testing.expect(std.mem.indexOf(u8, branch_result.stderr, "https://github.com/slugbyte/safeutils/tree/my%2Fbranch") != null);
+    try testing.expect(std.mem.indexOf(u8, branch_result.stdout, "https://github.com/slugbyte/safeutils/tree/my%2Fbranch") != null);
 }
 
 test "git repo is detected from a subdirectory by walking up parents" {
@@ -217,7 +217,7 @@ test "git repo is detected from a subdirectory by walking up parents" {
     defer result.deinit();
 
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils/tree/main") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "https://github.com/slugbyte/safeutils/tree/main") != null);
 }
 
 test "jj remote with a separate push URL uses only the fetch URL" {
@@ -234,7 +234,8 @@ test "jj remote with a separate push URL uses only the fetch URL" {
     defer result.deinit();
 
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "https://github.com/slugbyte/safeutils\n") != null);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "push") == null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "https://github.com/slugbyte/safeutils\n") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "push") == null);
+    try testing.expect(std.mem.indexOf(u8, result.stdout, "SECRET") == null);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "SECRET") == null);
 }

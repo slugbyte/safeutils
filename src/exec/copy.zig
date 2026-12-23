@@ -25,6 +25,9 @@ const CopyUndoData = struct {
     clobber_backup_path: []const u8,
     clobber_backup_trash_path: []const u8,
     clobber_backup_trashinfo_path: []const u8,
+    /// see ClobberInfo
+    clobber_inode: ?u64 = null,
+    clobber_backup_trash_inode: ?u64 = null,
 };
 
 const CopyUndoLog = util.UndoLog.UndoLog(CopyUndoData);
@@ -290,6 +293,19 @@ fn checkConflicts(ctx: *Context, copy_list: []const CopyItem, src_input: [][:0]c
             seen.value_ptr.* = item.src;
         }
     }
+
+    // Only for the srcs that were named: for these it is easy to copy one at a time. In a big
+    // tree, copyFile stops at the second name instead of replacing the first.
+    var seen_folded = std.StringHashMap([:0]const u8).init(ctx.arena);
+    for (copy_list) |item| {
+        if (!item.is_top or !should_join_src_to_dest) continue;
+        const seen = try seen_folded.getOrPut(try util.WorkDir.caseFoldedKey(ctx.arena, item.dest_key));
+        if (!seen.found_existing) {
+            seen.value_ptr.* = item.src;
+        } else if (!std.mem.eql(u8, path.basename(item.dest), path.basename(seen.value_ptr.*))) {
+            try ctx.reporter.pushError("src names differ only by upper/lower case and may land on the same dest, copy them one at a time: ({s}) and ({s})", .{ seen.value_ptr.*, item.src });
+        }
+    }
     if (ctx.reporter.isError()) {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
@@ -475,6 +491,7 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Ki
                 if (!is_merge_dir) {
                     const trashpath = try ctx.cwd.trash(ctx.arena, clobber_path, stat.kind);
                     result.clobber_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trashpath);
+                    result.clobber_inode = try ctx.cwd.inodeOf(trashpath);
                     result.clobber_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trashpath);
                     try ctx.reporter.pushWarning("trashed: $trash/{s}", .{path.basename(trashpath)});
                 }
@@ -486,10 +503,12 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Ki
                     if (try ctx.cwd.statNoFollow(backup_path)) |backup_stat| {
                         const trashpath = try ctx.cwd.trash(ctx.arena, backup_path, backup_stat.kind);
                         result.clobber_backup_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trashpath);
+                        result.clobber_backup_trash_inode = try ctx.cwd.inodeOf(trashpath);
                         result.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trashpath);
                         try ctx.reporter.pushWarning("trashed: $trash/{s}", .{path.basename(trashpath)});
                     }
                     try ctx.cwd.movePreserve(clobber_path, backup_path);
+                    result.clobber_inode = try ctx.cwd.inodeOf(backup_path);
                     try ctx.reporter.pushWarning("backup: {s}", .{backup_path});
                 }
             },
@@ -523,6 +542,8 @@ fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: [
             .clobber_backup_path = cr.clobber_backup_path,
             .clobber_backup_trash_path = cr.clobber_backup_trash_path,
             .clobber_backup_trashinfo_path = cr.clobber_backup_trashinfo_path,
+            .clobber_inode = cr.clobber_inode,
+            .clobber_backup_trash_inode = cr.clobber_backup_trash_inode,
         });
     }
     CopyUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "copy-undo.zon", undo_list.items);
@@ -554,15 +575,9 @@ pub fn undoCopy(ctx: *Context) !void {
                 preflight_ok = false;
             }
         }
-        const clobber_info = ClobberInfo{
-            .clobber_trash_path = file.clobber_trash_path,
-            .clobber_trashinfo_path = file.clobber_trashinfo_path,
-            .clobber_backup_path = file.clobber_backup_path,
-            .clobber_backup_trash_path = file.clobber_backup_trash_path,
-            .clobber_backup_trashinfo_path = file.clobber_backup_trashinfo_path,
-        };
-        if (try util.clobber_undo.preflight(ctx.cwd, clobber_info)) |missing| {
-            try ctx.reporter.pushError("undo failed: clobber path missing: ({s})", .{missing});
+        const clobber_info = ClobberInfo.fromEntry(file);
+        if (try util.clobber_undo.preflight(ctx.cwd, clobber_info)) |problem| {
+            try ctx.reporter.pushError("undo failed: clobber path {s}: ({s})", .{ problem.reason, problem.path });
             preflight_ok = false;
         }
         if (clobber_info.hasClobber()) {
@@ -612,13 +627,7 @@ pub fn undoCopy(ctx: *Context) !void {
     while (i > 0) {
         i -= 1;
         const file = files[i];
-        const clobber_info = ClobberInfo{
-            .clobber_trash_path = file.clobber_trash_path,
-            .clobber_trashinfo_path = file.clobber_trashinfo_path,
-            .clobber_backup_path = file.clobber_backup_path,
-            .clobber_backup_trash_path = file.clobber_backup_trash_path,
-            .clobber_backup_trashinfo_path = file.clobber_backup_trashinfo_path,
-        };
+        const clobber_info = ClobberInfo.fromEntry(file);
         if (clobber_info.hasClobber()) {
             // What is still at dest was put there after the copy. Stopping here would strand
             // the original, so move the newer item to the trash.

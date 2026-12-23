@@ -50,8 +50,11 @@ pub const help_msg =
     \\           "<target> <version>: <desc>" with the changelog as the message body,
     \\           tag <target>-v<version> with the same message
     \\        3. build again with the real commit and install that build
-    \\      If step 3 fails, the commit and tag are removed. A failed target stops
-    \\      the run: targets already released stay released, the rest are skipped.
+    \\      If step 3 fails, the commit and tag are removed. If files changed during
+    \\      its build, the release stands but is not installed. Ctrl-C during step 3
+    \\      leaves the commit and tag. Finish both with ii <target> --install, which
+    \\      builds from the tag. A failed target stops the run: targets already
+    \\      released stay released, the rest are skipped.
     \\    Examples:
     \\      ii trash -r --desc "fix symlink handling" --changelog "..."        1.2.3 > 1.2.4
     \\      ii trash -r --minor --desc "add --backup" --changelog "..."         1.2.3 > 1.3.0
@@ -2214,6 +2217,13 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
         else => return err,
     };
     if (!ctx.flag_silent) util.log("{s}: released {s} ({s}), tagged {s}", .{ target.name, release.version, stamp.commitShort(), plan.tag });
+
+    // The tree was clean when the release was committed, so a difference now was saved while
+    // the build ran and may be in the binary. Checked before installBuild records the build,
+    // or --install would reuse it. Not rolled back: the commit and tag are right.
+    if (try editedSince(ctx, project.root, commit, ":/")) {
+        return fail(ctx, "{s}: {s} is released but not installed: files changed during the build, so it may not match the tag. Run `ii {s} --install` to build it from the tag", .{ target.name, release.version, target.name });
+    }
 
     // 4. install. the release stands even if this fails
     installBuild(ctx, store, target.name, build) catch |err| switch (err) {

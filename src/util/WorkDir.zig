@@ -54,10 +54,9 @@ fn moveAcrossMountPoints(self: WorkDir, path_src: []const u8, path_dest: []const
     const source_stat = try self.statNoFollow(path_src) orelse return error.FileNotFound;
     switch (source_stat.kind) {
         .file => {
-            try self.copyFile(path_src, path_dest);
+            try self.copyFileWithMetadata(path_src, path_dest);
             // The source is still whole when deleting it fails, so undo the copy.
             errdefer self.dir.deleteFile(self.io, path_dest) catch {};
-            try self.dir.setFilePermissions(self.io, path_dest, source_stat.permissions, .{});
             try self.dir.deleteFile(self.io, path_src);
         },
         .sym_link => {
@@ -82,6 +81,34 @@ fn moveAcrossMountPoints(self: WorkDir, path_src: []const u8, path_dest: []const
         },
         else => return error.UnsupportedFileKind,
     }
+}
+
+/// copyFile for a move, where the source is deleted afterwards
+fn copyFileWithMetadata(self: WorkDir, path_src: []const u8, path_dest: []const u8) !void {
+    try self.copyFile(path_src, path_dest);
+    errdefer self.dir.deleteFile(self.io, path_dest) catch {};
+
+    const source = try self.dir.openFile(self.io, path_src, .{});
+    defer source.close(self.io);
+    const source_stat = try source.stat(self.io);
+    // Extended attributes can't be added to a file that is not writable.
+    const writable_mode = source_stat.permissions.toMode() | 0o200;
+    try self.dir.setFilePermissions(self.io, path_dest, .fromMode(writable_mode), .{});
+    const dest = try self.dir.openFile(self.io, path_dest, .{});
+    defer dest.close(self.io);
+    try self.copyMetadata(source.handle, source_stat, dest.handle, path_dest);
+}
+
+/// Give the finished copy at path_dest what else a rename would have kept: extended
+/// attributes and ACL (macOS: Finder tags, resource forks), mode, modification time.
+/// Only the mode has to work. Not every file system can store the others, and the source is
+/// deleted next, so there would be no use in failing here.
+fn copyMetadata(self: WorkDir, source: std.posix.fd_t, source_stat: Io.File.Stat, dest: std.posix.fd_t, path_dest: []const u8) !void {
+    if (builtin.os.tag == .macos) {
+        _ = std.c.fcopyfile(source, dest, null, .{ .XATTR = true, .ACL = true });
+    }
+    try self.dir.setFilePermissions(self.io, path_dest, source_stat.permissions, .{});
+    self.dir.setTimestamps(self.io, path_dest, .{ .modify_timestamp = .{ .new = source_stat.mtime } }) catch {};
 }
 
 /// Copy the content and mode of one file. error.PathAlreadyExists when something is at
@@ -146,7 +173,7 @@ fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8, 
             else => entry.kind,
         };
         switch (kind) {
-            .file => try self.copyFile(child_src, child_dest),
+            .file => try self.copyFileWithMetadata(child_src, child_dest),
             .sym_link => {
                 var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const link_target = try self.readLink(child_src, &link_buffer);
@@ -162,8 +189,11 @@ fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8, 
 
     // Last, because a read-only dir could not be filled. Until then dest is private, so a
     // private tree is never readable by others halfway.
+    // Adding the children also changed its modification time.
     const src_stat = try src_dir.stat(self.io);
-    try self.dir.setFilePermissions(self.io, dest_path, src_stat.permissions, .{});
+    var dest_dir = try self.dir.openDir(self.io, dest_path, .{ .iterate = true });
+    defer dest_dir.close(self.io);
+    try self.copyMetadata(src_dir.handle, src_stat, dest_dir.handle, dest_path);
 }
 
 /// stat a path and get null if FileNotFound
@@ -180,6 +210,12 @@ pub fn statNoFollow(self: WorkDir, sub_path: []const u8) !?Io.File.Stat {
         error.FileNotFound, error.NotDir => null,
         else => err,
     };
+}
+
+/// inode of what is at `path` itself, null when nothing is there
+pub fn inodeOf(self: WorkDir, path: []const u8) !?u64 {
+    const path_stat = try self.statNoFollow(path) orelse return null;
+    return @intCast(path_stat.inode);
 }
 
 /// read the target of a symlink into buffer
@@ -459,6 +495,14 @@ pub fn isPathAroundCwd(self: WorkDir, resolved_path: []const u8) !bool {
     return std.mem.eql(u8, cwd_path, resolved_path) or isPathInside(cwd_path, resolved_path);
 }
 
+/// A key that is equal for paths that may be the same place because the file system ignores
+/// letter case, the default on macOS. Two paths with equal keys can still be different on a
+/// case-sensitive volume, and only ASCII letters are folded.
+pub fn caseFoldedKey(allocator: Allocator, resolved_path: []const u8) ![]const u8 {
+    if (builtin.os.tag != .macos) return resolved_path;
+    return std.ascii.allocLowerString(allocator, resolved_path);
+}
+
 /// `path` without trailing slashes, "/" stays "/"
 pub fn trimTrailingSlashes(path: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
@@ -590,6 +634,11 @@ test "TEST: moving a dir across mount points keeps content, links and modes" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/private/key", .data = "secret", .flags = .{ .permissions = .fromMode(0o600) } });
     try tmp.dir.symLink(t.io, "missing", "src/link", .{});
 
+    const old: Io.Timestamp = .{ .nanoseconds = 1_600_000_000 * std.time.ns_per_s };
+    for ([_][]const u8{ "src/private/key", "src/private", "src" }) |path| {
+        try tmp.dir.setTimestamps(t.io, path, .{ .modify_timestamp = .{ .new = old } });
+    }
+
     // Called directly, since the test has no second file system to move to.
     try work_dir.moveAcrossMountPoints("src", "dest");
     try t.expect(try work_dir.statNoFollow("src") == null);
@@ -597,6 +646,9 @@ test "TEST: moving a dir across mount points keeps content, links and modes" {
     try t.expectEqual(0o750, (try work_dir.stat("dest")).?.permissions.toMode() & 0o777);
     try t.expectEqual(0o700, (try work_dir.stat("dest/private")).?.permissions.toMode() & 0o777);
     try t.expectEqual(0o600, (try work_dir.stat("dest/private/key")).?.permissions.toMode() & 0o777);
+    for ([_][]const u8{ "dest/private/key", "dest/private", "dest" }) |path| {
+        try t.expectEqual(old.nanoseconds, (try work_dir.stat(path)).?.mtime.nanoseconds);
+    }
     var link_buffer: util.FilepathBuffer = undefined;
     try t.expectEqualStrings("missing", try work_dir.readLink("dest/link", &link_buffer));
 }

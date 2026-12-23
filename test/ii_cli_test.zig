@@ -2556,3 +2556,26 @@ test "a symlinked CHANGELOG.md stops the release instead of being left out of it
     try expectContains(result.stderr, "git add did not stage");
     try expectGitUnchanged(tmp.dir, head);
 }
+
+test "files changed during the real build stop the install but keep the release" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    // Only the real build has a commit, so this passes the check before it.
+    try setupRepoWithConfig(tmp.dir, toolConfigWithRelease("\"sh\", \"-c\", \"sh build.sh tool; test \\\"$II_COMMIT\\\" = pending || echo '# edit' >> build.sh\"", ""));
+
+    const result = try releaseTool(iso, tmp.dir, &.{});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "files changed during the build");
+    try testing.expect(try tagExists(tmp.dir, "tool-v0.1.0"));
+    try testing.expect(!util.fileExists(tmp.dir, "bin/tool"));
+
+    // The edit is still there, and the release can be installed from its tag.
+    try expectGitOutput(tmp.dir, &.{ "diff", "--name-only" }, "build.sh");
+    const install = iso.run(tmp.dir, &.{ "tool", "--install" });
+    defer install.deinit();
+    try expectSuccess(install);
+    try expectInstalledOutput(tmp.dir, "bin/tool", "tool 0.1.0 release");
+}

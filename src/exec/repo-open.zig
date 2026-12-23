@@ -92,7 +92,9 @@ pub fn main(init: std.process.Init) !void {
     const url = try buildTargetUrl(&ctx, repo_kind, remote);
 
     if (ctx.flag_print) {
-        util.log("{s}", .{url});
+        // stdout, so $(repo-open --print) works. Written directly, since exiting does not flush.
+        const line = try util.fmt(arena, "{s}\n", .{url});
+        try std.Io.File.stdout().writeStreamingAll(ctx.io, line);
         ctx.reporter.EXIT_WITH_REPORT(0);
     }
 

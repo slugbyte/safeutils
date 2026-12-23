@@ -91,7 +91,7 @@ Usage: move src.. dest (--flags)
   When moving files into a directory dest must have '/' at the end.
   When moving multiple files last path must be a directory and have a '/' at the end.
 
-  Move will not partially move src.. paths. Everything must move or nothing will move.
+  All src.. paths are checked first, and nothing moves if one has a problem.
 
   Undo:
     -u --undo     Undo the most recent move operation.
@@ -164,8 +164,11 @@ Usage: ii (target..) (--flags)
            "<target> <version>: <desc>" with the changelog as the message body,
            tag <target>-v<version> with the same message
         3. build again with the real commit and install that build
-      If step 3 fails, the commit and tag are removed. A failed target stops
-      the run: targets already released stay released, the rest are skipped.
+      If step 3 fails, the commit and tag are removed. If files changed during
+      its build, the release stands but is not installed. Ctrl-C during step 3
+      leaves the commit and tag. Finish both with ii <target> --install, which
+      builds from the tag. A failed target stops the run: targets already
+      released stay released, the rest are skipped.
     Examples:
       ii trash -r --desc "fix symlink handling" --changelog "..."        1.2.3 > 1.2.4
       ii trash -r --minor --desc "add --backup" --changelog "..."         1.2.3 > 1.3.0

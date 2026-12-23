@@ -184,12 +184,11 @@ pub fn main(init: std.process.Init) !void {
         // Record undo metadata for this file.
         const abs_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
         const abs_trashinfo_path = try ctx.cwd.trashinfoPathAt(ctx.arena, ctx.trash_paths, trash_path);
-        const trashed_stat = try ctx.cwd.statNoFollow(abs_trash_path);
         try undo_files.append(ctx.arena, .{
             .original_path = original_path,
             .trash_path = abs_trash_path,
             .trashinfo_path = abs_trashinfo_path,
-            .inode = if (trashed_stat) |value| @as(u64, @intCast(value.inode)) else null,
+            .inode = try ctx.cwd.inodeOf(abs_trash_path),
         });
 
         success_count +|= 1;
@@ -197,6 +196,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (fail_count > 0) {
         try ctx.reporter.pushWarning("{d} files failed to trash. trashed {d}/{d} files.", .{ fail_count, success_count, success_count + fail_count });
+    }
+    if (ctx.reporter.isWarning() and undo_files.items.len > 0) {
+        // --undo would otherwise quietly undo an older command.
+        try ctx.reporter.pushWarning("not saved for --undo, because not every file was trashed", .{});
     }
     ctx.reporter.report();
     if (success_count > 1 and fail_count == 0) {
@@ -423,8 +426,42 @@ pub fn revertTrash(ctx: *Context, trash_name: []const u8) !void {
     }
     try ctx.cwd.movePreserve(revert_info.trash_path, revert_info.revert_path);
     try ctx.cwd.dir.deleteFile(ctx.io, revert_info.trashinfo_path);
+    forgetUndo(ctx, revert_info);
     util.log("restored: {s}", .{revert_info.revert_path});
     return;
+}
+
+/// Take an item that just left the trash out of the undo log. --undo could not restore it any
+/// more, and would fail on it instead of undoing what was trashed before it.
+fn forgetUndo(ctx: *Context, revert_info: RevertInfo) void {
+    forgetUndoOrFail(ctx, revert_info) catch |err| {
+        util.log("warning: could not update undo history ({t})", .{err});
+    };
+}
+
+fn forgetUndoOrFail(ctx: *Context, revert_info: RevertInfo) !void {
+    const log_path = try util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "trash-undo.zon");
+    const entries = try TrashUndoLog.read(ctx.arena, ctx.io, log_path);
+    const trash_path = try ctx.cwd.absolutePathZ(ctx.arena, revert_info.trash_path);
+    const inode: u64 = @intCast(revert_info.trash_stat.inode);
+
+    var is_changed = false;
+    var kept_entries = std.ArrayList(TrashUndoLog.Entry).empty;
+    for (entries) |entry| {
+        var kept_files = std.ArrayList(UndoData).empty;
+        for (entry.files) |file| {
+            // Trash names are used again, so an older entry can have the same path.
+            const is_same_item = std.mem.eql(u8, file.trash_path, trash_path) and (file.inode orelse inode) == inode;
+            if (is_same_item) {
+                is_changed = true;
+            } else {
+                try kept_files.append(ctx.arena, file);
+            }
+        }
+        if (kept_files.items.len == 0) continue;
+        try kept_entries.append(ctx.arena, .{ .timestamp = entry.timestamp, .files = kept_files.items });
+    }
+    if (is_changed) try TrashUndoLog.write(ctx.io, log_path, kept_entries.items);
 }
 
 /// true when `path` is a dir. Follows symlinks: a parent like /tmp is one on macOS.
@@ -443,6 +480,7 @@ pub fn fetchTrash(ctx: *Context, trash_name: []const u8) !void {
     }
     try ctx.cwd.movePreserve(revert_info.trash_path, fetch_basename);
     try ctx.cwd.dir.deleteFile(ctx.io, revert_info.trashinfo_path);
+    forgetUndo(ctx, revert_info);
     util.log("fetched: ./{s}", .{fetch_basename});
     return;
 }
