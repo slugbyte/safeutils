@@ -2060,6 +2060,10 @@ const CommitState = enum { written, staged, committed, tagged };
 const ReleaseFiles = struct {
     release: ?[]const u8,
     changelog: ?[]const u8,
+    /// HEAD before the release commit
+    head: []const u8,
+    /// the release commit, null until it exists
+    commit: ?[]const u8 = null,
 };
 
 fn releaseTargets(ctx: *Context, project: Project, targets: []const *const Target, stamp: Stamp) !void {
@@ -2141,15 +2145,19 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
         // Before anything is committed, make sure the build made what .install lists.
         _ = try hashSources(ctx, store, target, check_bin);
         try testTarget(ctx, project, target, check_stamp);
-        const status = try runCapture(ctx, &.{ "git", "-C", project.root, "status", "--porcelain" }) orelse
-            return fail(ctx, "{s}: could not run git status after the check build, nothing was committed", .{target.name});
-        if (status.len != 0) {
-            return fail(ctx, "{s}: the build changed files tracked by git, nothing was committed:\n{s}", .{ target.name, status });
-        }
+    }
+    // Checked with --no-check too: an earlier target's build gave the tree time to
+    // change, and the release commit would take in anything staged since.
+    const status = try runCapture(ctx, &.{ "git", "-C", project.root, "status", "--porcelain" }) orelse
+        return fail(ctx, "{s}: could not run git status before the release commit, nothing was committed", .{target.name});
+    if (status.len != 0) {
+        return fail(ctx, "{s}: the build changed files tracked by git, nothing was committed:\n{s}", .{ target.name, status });
     }
 
     // 2. record the release in ii.re.zon and CHANGELOG.md, commit, and tag
-    const original: ReleaseFiles = .{
+    var original: ReleaseFiles = .{
+        .head = try runCapture(ctx, &.{ "git", "-C", project.root, "rev-parse", "HEAD" }) orelse
+            return fail(ctx, "{s}: could not read HEAD, nothing was committed", .{target.name}),
         .release = try readFileZ(ctx, project.release_path),
         .changelog = try readFileZ(ctx, project.changelog_path),
     };
@@ -2178,16 +2186,23 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
         error.Failed => return rollbackRelease(ctx, project, plan, original, .written),
         else => return err,
     };
+    // A symlinked or differently-cased CHANGELOG.md is written but not staged by the add above.
+    if (try runCapture(ctx, &.{ "git", "-C", project.root, "diff", "--quiet" }) == null) {
+        try ctx.reporter.pushError("{s}: git add did not stage {s} and {s}, are they symlinks or tracked with other upper/lower case?", .{ target.name, release_file_name, changelog_file_name });
+        return rollbackRelease(ctx, project, plan, original, .staged);
+    }
     // --cleanup=whitespace keeps "#" lines in the changelog body: git tag strips them by default.
     gitRun(ctx, project.root, &.{ "commit", "-q", "--cleanup=whitespace", "-m", message }) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .staged),
         else => return err,
     };
+    // Read right after the commit, so a rollback only ever undoes this one.
+    original.commit = try runCapture(ctx, &.{ "git", "-C", project.root, "rev-parse", "HEAD" });
     gitRun(ctx, project.root, &.{ "tag", "-a", "--cleanup=whitespace", plan.tag, "-m", message }) catch |err| switch (err) {
         error.Failed => return rollbackRelease(ctx, project, plan, original, .committed),
         else => return err,
     };
-    const commit = try runCapture(ctx, &.{ "git", "-C", project.root, "rev-parse", "HEAD" }) orelse {
+    const commit = original.commit orelse {
         try ctx.reporter.pushError("{s}: could not read the release commit", .{target.name});
         return rollbackRelease(ctx, project, plan, original, .tagged);
     };
@@ -2207,10 +2222,20 @@ fn releaseOne(ctx: *Context, project: Project, store: *Store, plan: ReleasePlan,
     };
 }
 
+/// true when `path` is not what `commit` holds, false when there is no commit yet
+fn editedSince(ctx: *Context, root: []const u8, commit: ?[]const u8, path: []const u8) !bool {
+    const hash = commit orelse return false;
+    return try runCapture(ctx, &.{ "git", "-C", root, "diff", "--quiet", hash, "--", path }) == null;
+}
+
 /// undo a release commit as far as it got, always returns error.Failed
 fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original: ReleaseFiles, state: CommitState) !void {
     const name = plan.target.name;
     var ok = true;
+    // An edit made since the release commit exists nowhere else, so that file is
+    // kept. Compared before the reset below, which takes a new file out of the index.
+    const release_edited = try editedSince(ctx, project.root, original.commit, project.release_path);
+    const changelog_edited = try editedSince(ctx, project.root, original.commit, project.changelog_path);
     if (@backingInt(state) >= @backingInt(CommitState.tagged)) {
         gitRun(ctx, project.root, &.{ "tag", "-d", plan.tag }) catch |err| switch (err) {
             error.Failed => ok = false,
@@ -2218,10 +2243,15 @@ fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original:
         };
     }
     if (@backingInt(state) >= @backingInt(CommitState.committed)) {
-        gitRun(ctx, project.root, &.{ "reset", "-q", "--soft", "HEAD~1" }) catch |err| switch (err) {
-            error.Failed => ok = false,
-            else => return err,
-        };
+        // update-ref only moves HEAD if it still is the release commit: a commit or
+        // a checkout made while the build ran must not be undone in its place.
+        const commit = original.commit orelse "";
+        const moved = commit.len > 0 and
+            try runCapture(ctx, &.{ "git", "-C", project.root, "update-ref", "-m", "ii: roll back a release", "HEAD", original.head, commit }) != null;
+        if (!moved) {
+            try ctx.reporter.pushError("{s}: HEAD changed during the release, so the release commit {s} was left in place, revert or drop it by hand", .{ name, commit });
+            return error.Failed;
+        }
     }
     if (@backingInt(state) >= @backingInt(CommitState.staged)) {
         // the release started from a clean tree, so anything staged now is
@@ -2231,11 +2261,15 @@ fn rollbackRelease(ctx: *Context, project: Project, plan: ReleasePlan, original:
             else => return err,
         };
     }
-    const restores = [_]struct { path: []const u8, bytes: ?[]const u8 }{
-        .{ .path = project.release_path, .bytes = original.release },
-        .{ .path = project.changelog_path, .bytes = original.changelog },
+    const restores = [_]struct { path: []const u8, bytes: ?[]const u8, edited: bool }{
+        .{ .path = project.release_path, .bytes = original.release, .edited = release_edited },
+        .{ .path = project.changelog_path, .bytes = original.changelog, .edited = changelog_edited },
     };
     for (restores) |restore| {
+        if (restore.edited) {
+            try ctx.reporter.pushWarning("{s}: {s} was edited during the release, left as it is, remove the release's entry by hand", .{ name, restore.path });
+            continue;
+        }
         const restored = if (restore.bytes) |bytes|
             Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = restore.path, .data = bytes })
         else

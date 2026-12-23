@@ -2465,3 +2465,94 @@ test "a destination inside or around another name's is refused" {
         try expectFileContent(tmp.dir, data_dir ++ "/demo/a.css", "same\n");
     }
 }
+
+/// a release command that runs `side_effect` in the real build, then fails it
+fn failingRelease(comptime side_effect: []const u8) []const u8 {
+    return toolConfigWithRelease("\"sh\", \"-c\", \"test \\\"$II_COMMIT\\\" = pending && exec sh build.sh tool; " ++ side_effect ++ "; exit 1\"", "");
+}
+
+test "a rollback keeps an edit made to CHANGELOG.md during the build" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupRepoWithConfig(tmp.dir, failingRelease("echo handwritten >> CHANGELOG.md"));
+    const head = try gitHead(tmp.dir);
+    defer testing.allocator.free(head);
+
+    const result = try releaseTool(iso, tmp.dir, &.{});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "was edited during the release, left as it is");
+    try expectGitOutput(tmp.dir, &.{ "rev-parse", "HEAD" }, head);
+    const changelog = try util.readFile(tmp.dir, "CHANGELOG.md");
+    defer testing.allocator.free(changelog);
+    try expectContains(changelog, "handwritten");
+    // The file nobody edited is still put back.
+    try testing.expect(!util.fileExists(tmp.dir, "ii.re.zon"));
+}
+
+test "a rollback never drops a commit or moves a branch made during the build" {
+    // Each leaves HEAD somewhere other than the release commit.
+    const side_effects = [_][]const u8{
+        failingRelease("git commit -q --allow-empty -m mine"),
+        failingRelease("git checkout -q other"),
+    };
+    const subjects = [_][]const u8{ "mine", "seed" };
+    for (side_effects, subjects) |config, subject| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const iso = try Isolated.init(tmp.dir);
+        defer iso.deinit();
+        try setupRepoWithConfig(tmp.dir, config);
+        try runCommand(tmp.dir, &.{ "git", "branch", "other" });
+
+        const result = try releaseTool(iso, tmp.dir, &.{});
+        defer result.deinit();
+        try testing.expectEqual(@as(?u8, 1), result.code);
+        try expectContains(result.stderr, "HEAD changed during the release");
+        try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, subject);
+        try testing.expect(!try tagExists(tmp.dir, "tool-v0.1.0"));
+    }
+}
+
+test "--no-check does not commit work staged while an earlier target was building" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try setupRepoWithConfig(tmp.dir,
+        \\.{
+        \\    .{ .name = "tool", .lang = .cmd, .out = "out/tool", .release = .{ "sh", "-c", "sh build.sh tool; echo wip > work.txt; git add work.txt" }, .@"test" = .{} },
+        \\    .{ .name = "two", .lang = .cmd, .out = "out/two", .release = .{ "sh", "build.sh", "two" }, .@"test" = .{} },
+        \\}
+        \\
+    );
+
+    const result = iso.run(tmp.dir, &.{ "tool", "two", "--release", "--no-check", "--desc", "d", "--changelog", "- notes" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "work.txt");
+    try expectGitOutput(tmp.dir, &.{ "log", "-1", "--format=%s" }, "tool 0.1.0: d");
+    try testing.expect(!try tagExists(tmp.dir, "two-v0.1.0"));
+    try expectGitOutput(tmp.dir, &.{ "diff", "--cached", "--name-only" }, "work.txt");
+}
+
+test "a symlinked CHANGELOG.md stops the release instead of being left out of it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const iso = try Isolated.init(tmp.dir);
+    defer iso.deinit();
+    try tmp.dir.createDirPath(io, "docs");
+    try util.writeFile(tmp.dir, "docs/CHANGELOG.md", "# Changelog\n");
+    try tmp.dir.symLink(io, "docs/CHANGELOG.md", "CHANGELOG.md", .{});
+    try setupRepoWithConfig(tmp.dir, tool_config);
+    const head = try gitHead(tmp.dir);
+    defer testing.allocator.free(head);
+
+    const result = try releaseTool(iso, tmp.dir, &.{});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try expectContains(result.stderr, "git add did not stage");
+    try expectGitUnchanged(tmp.dir, head);
+}
