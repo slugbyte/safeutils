@@ -136,9 +136,8 @@ pub fn main(init: std.process.Init) !void {
     for (ctx.positionals) |path_input| {
         // `link/` names the dir behind the symlink, and trashing that would leave the link
         // dangling. Tab completion adds the slash, so take it as the link itself.
-        const path = trimTrailingSlashes(path_input);
-        const basename = std.fs.path.basename(path);
-        if (std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) {
+        const path = WorkDir.trimTrailingSlashes(path_input);
+        if (WorkDir.isDotPath(path)) {
             fail_count +|= 1;
             try ctx.reporter.pushWarning("refusing to trash '.' or '..': ({s})", .{path_input});
             continue;
@@ -211,14 +210,8 @@ pub fn main(init: std.process.Init) !void {
         TrashUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "trash-undo.zon", undo_files.items);
     }
 
-    ctx.reporter.EXIT_WITH_REPORT(status);
-}
-
-/// `path` without trailing slashes, "/" stays "/"
-fn trimTrailingSlashes(path: []const u8) []const u8 {
-    const trimmed = std.mem.trimEnd(u8, path, "/");
-    if (trimmed.len == 0) return path[0..@min(path.len, 1)];
-    return trimmed;
+    // Not EXIT_WITH_REPORT, the warnings are already printed above.
+    std.process.exit(status);
 }
 
 pub const RevertInfo = struct {
@@ -428,7 +421,7 @@ pub fn revertTrash(ctx: *Context, trash_name: []const u8) !void {
             ctx.reporter.EXIT_WITH_REPORT(1);
         }
     }
-    try ctx.cwd.move(revert_info.trash_path, revert_info.revert_path);
+    try ctx.cwd.movePreserve(revert_info.trash_path, revert_info.revert_path);
     try ctx.cwd.dir.deleteFile(ctx.io, revert_info.trashinfo_path);
     util.log("restored: {s}", .{revert_info.revert_path});
     return;
@@ -448,7 +441,7 @@ pub fn fetchTrash(ctx: *Context, trash_name: []const u8) !void {
         try ctx.reporter.pushError("fetch dest already exists: (./{s})", .{fetch_basename});
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
-    try ctx.cwd.move(revert_info.trash_path, fetch_basename);
+    try ctx.cwd.movePreserve(revert_info.trash_path, fetch_basename);
     try ctx.cwd.dir.deleteFile(ctx.io, revert_info.trashinfo_path);
     util.log("fetched: ./{s}", .{fetch_basename});
     return;
@@ -544,7 +537,7 @@ pub fn undoTrash(ctx: *Context) !void {
     while (restore_index > 0) {
         restore_index -= 1;
         const file = files[restore_index];
-        try ctx.cwd.move(file.trash_path, file.original_path);
+        try ctx.cwd.movePreserve(file.trash_path, file.original_path);
         if (file.trashinfo_path.len > 0) {
             ctx.cwd.dir.deleteFile(ctx.io, file.trashinfo_path) catch {};
         }

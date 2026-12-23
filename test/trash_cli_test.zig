@@ -1069,12 +1069,6 @@ fn expectTrashed(dir: std.Io.Dir, name: []const u8, expected: bool) !void {
     try testing.expectEqual(expected, exists);
 }
 
-fn expectFile(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
-    const content = try util.readFile(dir, path);
-    defer testing.allocator.free(content);
-    try testing.expectEqualStrings(expected, content);
-}
-
 test "TEST: an item that can't be trashed does not stop the ones after it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1089,7 +1083,7 @@ test "TEST: an item that can't be trashed does not stop the ones after it" {
     if (result.code == 0) return error.SkipZigTest;
     try testing.expectEqual(@as(?u8, 1), result.code);
     try testing.expect(std.mem.indexOf(u8, result.stderr, "unable to trash: (readonly/stuck)") != null);
-    try expectFile(tmp.dir, "readonly/stuck", "readonly/stuck");
+    try util.expectFile(tmp.dir, "readonly/stuck", "readonly/stuck");
     try expectTrashed(tmp.dir, "first", true);
     try expectTrashed(tmp.dir, "last", true);
 }
@@ -1108,7 +1102,7 @@ test "TEST: a name too long for a .trashinfo is still trashed and undone" {
     const undo_result = runTrash(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
     try testing.expectEqual(@as(?u8, 0), undo_result.code);
-    for ([_][]const u8{ "one", &long_name, "two" }) |name| try expectFile(tmp.dir, name, name);
+    for ([_][]const u8{ "one", &long_name, "two" }) |name| try util.expectFile(tmp.dir, name, name);
 }
 
 test "TEST: undo restores a child and its parent trashed by one command" {
@@ -1125,8 +1119,8 @@ test "TEST: undo restores a child and its parent trashed by one command" {
     const undo_result = runTrash(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
     try testing.expectEqual(@as(?u8, 0), undo_result.code);
-    try expectFile(tmp.dir, "parent/sub/child", "child");
-    try expectFile(tmp.dir, "parent/other", "other");
+    try util.expectFile(tmp.dir, "parent/sub/child", "child");
+    try util.expectFile(tmp.dir, "parent/other", "other");
 }
 
 test "TEST: a trailing slash on a symlink trashes the link, not the dir behind it" {
@@ -1139,13 +1133,13 @@ test "TEST: a trailing slash on a symlink trashes the link, not the dir behind i
     const result = runTrash(tmp.dir, &.{"link/"});
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try expectFile(tmp.dir, "real/f", "f");
+    try util.expectFile(tmp.dir, "real/f", "f");
     try testing.expect(!util.dirExists(tmp.dir, "link"));
 
     const undo_result = runTrash(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
     try testing.expectEqual(@as(?u8, 0), undo_result.code);
-    try expectFile(tmp.dir, "link/f", "f");
+    try util.expectFile(tmp.dir, "link/f", "f");
 }
 
 test "TEST: trashing . or .. is refused" {
@@ -1177,13 +1171,13 @@ test "TEST: trashinfo and undo get the real place of a path with .. after a syml
     const result = runTrash(tmp.dir, &.{"work/link/../f"});
     defer result.deinit();
     try testing.expectEqual(@as(?u8, 0), result.code);
-    try expectFile(tmp.dir, "work/f", "here");
+    try util.expectFile(tmp.dir, "work/f", "here");
     try testing.expect(!util.fileExists(tmp.dir, "other/f"));
 
     const undo_result = runTrash(tmp.dir, &.{"--undo"});
     defer undo_result.deinit();
     try testing.expectEqual(@as(?u8, 0), undo_result.code);
-    try expectFile(tmp.dir, "other/f", "other");
+    try util.expectFile(tmp.dir, "other/f", "other");
 }
 
 test "TEST: revert and fetch reject extra arguments and a repeated flag" {
@@ -1272,5 +1266,5 @@ test "TEST: fzf restores names with spaces at the ends, newlines and non-ASCII" 
         else => return err,
     };
     defer result.deinit();
-    for (names) |name| try expectFile(tmp.dir, name, name);
+    for (names) |name| try util.expectFile(tmp.dir, name, name);
 }

@@ -195,3 +195,44 @@ pub fn dirExists(dir: Io.Dir, path: []const u8) bool {
     const stat = dir.statFile(io, path, .{}) catch return false;
     return stat.kind == .directory;
 }
+
+/// A command line that must be refused before it changes anything.
+pub const RefusalCase = struct {
+    /// created with their own path as content
+    files: []const []const u8,
+    /// dir under the tmp dir to run in
+    cwd: []const u8 = ".",
+    args: []const []const u8,
+    /// part of the error
+    message: []const u8,
+};
+
+/// Run each case in its own tmp dir and check that it fails with the message and that every
+/// file is still where it was, with the same content.
+pub fn expectRefused(run: *const fn (cwd_dir: Io.Dir, args: []const []const u8) CliResult, cases: []const RefusalCase) !void {
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for (case.files) |path| try writeFileWithParents(tmp.dir, path, path);
+        var cwd_dir = try tmp.dir.openDir(io, case.cwd, .{});
+        defer cwd_dir.close(io);
+
+        const result = run(cwd_dir, case.args);
+        defer result.deinit();
+        errdefer std.debug.print("case: {s}\nstderr: {s}\n", .{ case.message, result.stderr });
+        try testing.expectEqual(@as(?u8, 1), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, case.message) != null);
+        for (case.files) |path| try expectFile(tmp.dir, path, path);
+    }
+}
+
+pub fn writeFileWithParents(dir: Io.Dir, path: []const u8, content: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+    try writeFile(dir, path, content);
+}
+
+pub fn expectFile(dir: Io.Dir, path: []const u8, expected: []const u8) !void {
+    const content = try readFile(dir, path);
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings(expected, content);
+}

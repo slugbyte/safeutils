@@ -417,8 +417,8 @@ fn hasParentComponent(path: []const u8) bool {
 fn realParentPathZ(self: WorkDir, allocator: Allocator, path: []const u8) !?[:0]const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const basename = std.fs.path.basename(trimmed);
-    // `..` and `.` name a dir by where it is, there is no last component to keep.
-    const is_dir_reference = std.mem.eql(u8, basename, "..") or std.mem.eql(u8, basename, ".");
+    // There is no last component to keep then.
+    const is_dir_reference = isDotPath(trimmed);
     const real_part = if (is_dir_reference) trimmed else std.fs.path.dirname(trimmed) orelse return null;
 
     var real_path_buffer: util.FilepathBuffer = undefined;
@@ -449,6 +449,28 @@ pub fn isPathInside(path: []const u8, dir: []const u8) bool {
     if (path.len <= dir_trimmed.len) return false;
     if (!std.mem.startsWith(u8, path, dir_trimmed)) return false;
     return path[dir_trimmed.len] == '/';
+}
+
+/// true when `resolved_path` (see resolvePath) is self.dir or a dir that holds it.
+/// Moving that away would pull the cwd out from under the command and the user's shell.
+pub fn isPathAroundCwd(self: WorkDir, resolved_path: []const u8) !bool {
+    var cwd_path_buffer: util.FilepathBuffer = undefined;
+    const cwd_path = try self.realpathDir(&cwd_path_buffer);
+    return std.mem.eql(u8, cwd_path, resolved_path) or isPathInside(cwd_path, resolved_path);
+}
+
+/// `path` without trailing slashes, "/" stays "/"
+pub fn trimTrailingSlashes(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return path[0..@min(path.len, 1)];
+    return trimmed;
+}
+
+/// true when the last component of `path` is `.` or `..`, which name a dir by where it is
+/// and can't be renamed
+pub fn isDotPath(path: []const u8) bool {
+    const basename = std.fs.path.basename(path);
+    return std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..");
 }
 
 test "isPathInside" {

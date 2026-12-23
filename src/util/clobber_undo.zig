@@ -45,16 +45,18 @@ pub fn preflight(cwd: WorkDir, info: ClobberInfo) !?[]const u8 {
 /// Trash clobber: move clobber_trash_path back to dest_path, delete trashinfo.
 /// Backup clobber: move clobber_backup_path back to dest_path, then restore
 /// the backup chain (backup-trash → backup) if recorded.
+///
+/// error.PathAlreadyExists when something is in the way, it is never replaced.
 pub fn execute(cwd: WorkDir, dest_path: []const u8, info: ClobberInfo) !void {
     if (info.clobber_trash_path.len > 0) {
-        try cwd.move(info.clobber_trash_path, dest_path);
+        try cwd.movePreserve(info.clobber_trash_path, dest_path);
         if (info.clobber_trashinfo_path.len > 0) {
             cwd.dir.deleteFile(cwd.io, info.clobber_trashinfo_path) catch {};
         }
     } else if (info.clobber_backup_path.len > 0) {
-        try cwd.move(info.clobber_backup_path, dest_path);
+        try cwd.movePreserve(info.clobber_backup_path, dest_path);
         if (info.clobber_backup_trash_path.len > 0) {
-            try cwd.move(info.clobber_backup_trash_path, info.clobber_backup_path);
+            try cwd.movePreserve(info.clobber_backup_trash_path, info.clobber_backup_path);
             if (info.clobber_backup_trashinfo_path.len > 0) {
                 cwd.dir.deleteFile(cwd.io, info.clobber_backup_trashinfo_path) catch {};
             }

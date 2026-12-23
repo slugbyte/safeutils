@@ -799,3 +799,84 @@ test "case-only rename on a case-insensitive fs renames without clobbering" {
     }
     try testing.expectEqualStrings("Notes.txt", found_name);
 }
+
+test "moves that would clobber a src or the cwd are refused before anything moves" {
+    try util.expectRefused(runMoveIsolated, &.{
+        .{ .files = &.{ "x/keep", "o/x" }, .cwd = "x", .args = &.{ "-t", "../o/x", "." }, .message = "current dir" },
+        .{ .files = &.{ "x/keep", "o/x" }, .cwd = "x", .args = &.{ "-b", "../o/x", "../x" }, .message = "current dir" },
+        .{ .files = &.{"f"}, .args = &.{ "-t", "f", "" }, .message = "dest is empty" },
+        .{ .files = &.{ "a/f", "d/g" }, .args = &.{ "-t", "a/.", "d/" }, .message = "cannot move '.' or '..'" },
+        .{ .files = &.{ "a/x", "d/g" }, .args = &.{ "a", "a/x", "d/" }, .message = "moves before it" },
+        .{ .files = &.{ "x", "d/x/z" }, .args = &.{ "-t", "x", "d/x/z", "d/" }, .message = "also remove src" },
+        .{ .files = &.{ "x", "d/x/z" }, .args = &.{ "-t", "d/x/z", "x", "d/" }, .message = "also remove src" },
+        .{ .files = &.{ "x", "x.backup~/f" }, .args = &.{ "-b", "x.backup~/f", "x" }, .message = "backup path" },
+    });
+}
+
+test "dest that holds src is refused when spelled with other letter case" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFileWithParents(tmp.dir, "Foo/foo", "data");
+    try util.writeFileWithParents(tmp.dir, "Bar.backup~", "data");
+    try util.writeFileWithParents(tmp.dir, "bar", "dest");
+    // Skip on case-sensitive filesystems, where these are different paths.
+    if (!util.dirExists(tmp.dir, "foo")) return error.SkipZigTest;
+
+    const inside = runMoveIsolated(tmp.dir, &.{ "-t", "Foo/foo", "foo" });
+    defer inside.deinit();
+    try testing.expectEqual(@as(?u8, 1), inside.code);
+    try util.expectFile(tmp.dir, "Foo/foo", "data");
+
+    const backup = runMoveIsolated(tmp.dir, &.{ "-b", "Bar.backup~", "bar" });
+    defer backup.deinit();
+    try testing.expectEqual(@as(?u8, 1), backup.code);
+    try util.expectFile(tmp.dir, "Bar.backup~", "data");
+}
+
+test "undo restores a child and its parent moved by one command" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a/x", "a/y" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+    try tmp.dir.createDir(io, "d", .default_dir);
+    const move_result = runMoveIsolated(tmp.dir, &.{ "a/x", "a", "d/" });
+    defer move_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), move_result.code);
+    try util.expectFile(tmp.dir, "d/a/y", "a/y");
+
+    const undo_result = runMoveIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    for ([_][]const u8{ "a/x", "a/y" }) |path| try util.expectFile(tmp.dir, path, path);
+}
+
+test "an unknown flag stops --undo" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFile(tmp.dir, "a", "a");
+    const move_result = runMoveIsolated(tmp.dir, &.{ "a", "b" });
+    defer move_result.deinit();
+
+    const undo_result = runMoveIsolated(tmp.dir, &.{ "--undo", "--bogus" });
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 1), undo_result.code);
+    try util.expectFile(tmp.dir, "b", "a");
+}
+
+test "a trailing slash on a symlink src moves the link, and undo puts it back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFileWithParents(tmp.dir, "real/f", "f");
+    try tmp.dir.symLink(io, "real", "link", .{});
+
+    const move_result = runMoveIsolated(tmp.dir, &.{ "link/", "moved" });
+    defer move_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), move_result.code);
+    try util.expectFile(tmp.dir, "real/f", "f");
+    const stat = try tmp.dir.statFile(io, "moved", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, stat.kind);
+
+    const undo_result = runMoveIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try util.expectFile(tmp.dir, "link/f", "f");
+}

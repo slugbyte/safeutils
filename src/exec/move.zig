@@ -60,6 +60,9 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     var ctx = try Context.init(arena, init);
     if (builtin.mode == .debug) ctx.debugPrint();
+    if (ctx.reporter.isError()) {
+        ctx.reporter.EXIT_WITH_REPORT(1);
+    }
 
     if (ctx.flag_help) {
         util.log("{s}\n\n  Version:\n    {s}", .{ help_msg, build_option.version_line });
@@ -77,6 +80,24 @@ pub fn main(init: std.process.Init) !void {
             ctx.reporter.EXIT_WITH_REPORT(1);
         }
         return undoMove(&ctx);
+    }
+
+    if (ctx.positionals.len > 1) {
+        for (ctx.positionals[0 .. ctx.positionals.len - 1]) |*src_path| {
+            // `link/` names the dir behind the symlink. Moving that would leave the link
+            // dangling and undo could not put it back, so take it as the link itself.
+            src_path.* = try arena.dupeSentinel(u8, WorkDir.trimTrailingSlashes(src_path.*), 0);
+            if (WorkDir.isDotPath(src_path.*)) {
+                try ctx.reporter.pushError("cannot move '.' or '..': ({s})", .{src_path.*});
+            }
+        }
+        if (ctx.positionals[ctx.positionals.len - 1].len == 0) {
+            // "" would resolve to the cwd. It usually comes from an unset shell variable.
+            try ctx.reporter.pushError("dest is empty", .{});
+        }
+        if (ctx.reporter.isError()) {
+            ctx.reporter.EXIT_WITH_REPORT(1);
+        }
     }
 
     switch (ctx.positionals.len) {
@@ -202,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
                         try checkMovePair(&ctx, src_path, real_dest_path);
                     }
                 }
+                try checkSourceOverlap(&ctx, src_path_list, dest_path);
                 if (ctx.reporter.isError() or ctx.reporter.isWarning()) {
                     try ctx.reporter.pushError("moved 0/{d} files", .{src_path_list.len});
                     return ctx.reporter.EXIT_WITH_REPORT(1);
@@ -230,21 +252,72 @@ fn checkMovePair(ctx: *Context, src_path: []const u8, real_dest_path: []const u8
     if (WorkDir.isPathInside(dest_resolved, src_resolved)) {
         try ctx.reporter.pushError("cannot move a directory into itself: ({s} > {s})", .{ src_path, real_dest_path });
     }
-    if (WorkDir.isPathInside(src_resolved, dest_resolved)) {
+    const src_stat = try ctx.cwd.statNoFollow(src_path) orelse return;
+    if (WorkDir.isPathInside(src_resolved, try dirSpelledOnDisk(ctx, dest_resolved))) {
         try ctx.reporter.pushError("dest contains src, clobbering dest would also remove src: ({s} > {s})", .{ src_path, real_dest_path });
     }
     if (ctx.flag_clobber_style == .Backup) {
+        // What is at the backup path is trashed to make room for the backup.
         const backup_resolved = try util.fmt(ctx.arena, "{s}.backup~", .{dest_resolved});
-        if (std.mem.eql(u8, src_resolved, backup_resolved)) {
-            try ctx.reporter.pushError("src is dest's backup path, backing up dest would trash src: ({s})", .{src_path});
+        const is_src = if (try ctx.cwd.statNoFollow(backup_resolved)) |backup_stat|
+            backup_stat.inode == src_stat.inode and backup_stat.kind == src_stat.kind
+        else
+            false;
+        if (is_src or WorkDir.isPathInside(src_resolved, try dirSpelledOnDisk(ctx, backup_resolved))) {
+            try ctx.reporter.pushError("dest's backup path is or contains src, backing up dest would trash src: ({s})", .{src_path});
         }
+    }
+    if (ctx.flag_clobber_style != .NoClobber and try ctx.cwd.isPathAroundCwd(dest_resolved)) {
+        try ctx.reporter.pushError("dest is or contains the current dir, add '/' to move into it: ({s})", .{real_dest_path});
     }
     // A hard link (or the same file reached through another spelling) is the same file
     // under another name: clobbering dest would destroy src.
-    const src_stat = try ctx.cwd.statNoFollow(src_path) orelse return;
     const dest_stat = try ctx.cwd.statNoFollow(real_dest_path) orelse return;
     if (src_stat.inode == dest_stat.inode and src_stat.kind == dest_stat.kind) {
         try ctx.reporter.pushError("src and dest are the same file: ({s} == {s})", .{ src_path, real_dest_path });
+    }
+}
+
+/// `resolved_path` the way the disk spells it when it is a dir, else unchanged. The paths
+/// of things inside it are spelled that way, also on a case-insensitive file system.
+fn dirSpelledOnDisk(ctx: *Context, resolved_path: []const u8) ![]const u8 {
+    const stat = try ctx.cwd.statNoFollow(resolved_path) orelse return resolved_path;
+    if (stat.kind != .directory) return resolved_path;
+    return ctx.cwd.dir.realPathFileAlloc(ctx.io, resolved_path, ctx.arena);
+}
+
+/// Push errors for srcs that would be gone by the time it is their turn: because a dir
+/// that holds them moves first, or because the dest of another src is clobbered.
+fn checkSourceOverlap(ctx: *Context, src_path_list: []const [:0]const u8, dest_path: []const u8) !void {
+    // Resolved paths that move away, mapped to the src that causes it.
+    var clobbered_paths = std.StringHashMap([]const u8).init(ctx.arena);
+    for (src_path_list) |src_path| {
+        const real_dest_path = try util.fmt(ctx.arena, "{s}{s}", .{ dest_path, basename(src_path) });
+        if (try ctx.cwd.statNoFollow(real_dest_path) == null) continue;
+        const dest_resolved = try ctx.cwd.resolvePath(ctx.arena, real_dest_path);
+        try clobbered_paths.put(try dirSpelledOnDisk(ctx, dest_resolved), src_path);
+        if (ctx.flag_clobber_style == .Backup) {
+            const backup_resolved = try util.fmt(ctx.arena, "{s}.backup~", .{dest_resolved});
+            try clobbered_paths.put(try dirSpelledOnDisk(ctx, backup_resolved), src_path);
+        }
+    }
+
+    var earlier_srcs = std.StringHashMap([]const u8).init(ctx.arena);
+    for (src_path_list) |src_path| {
+        const src_resolved = try ctx.cwd.resolvePath(ctx.arena, src_path);
+        // Bounded by the number of path components.
+        var ancestor: ?[]const u8 = src_resolved;
+        while (ancestor) |key| : (ancestor = dirname(key)) {
+            if (earlier_srcs.get(key)) |parent_src| {
+                try ctx.reporter.pushError("src is inside a src that moves before it: ({s}) is in ({s})", .{ src_path, parent_src });
+                break;
+            }
+            if (clobbered_paths.get(key)) |other_src| {
+                try ctx.reporter.pushError("clobbering the dest of ({s}) would also remove src: ({s})", .{ other_src, src_path });
+                break;
+            }
+        }
+        try earlier_srcs.put(src_resolved, src_path);
     }
 }
 
@@ -337,7 +410,8 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
     const case_only = try isCaseOnlyRename(ctx, src_path, real_dest_path);
     if (case_only) {} else if (try ctx.cwd.statNoFollow(real_dest_path)) |dest_stat| {
         switch (ctx.flag_clobber_style) {
-            .NoClobber => ctx.reporter.PANIC_WITH_REPORT("NoClobber should be unreachable", .{}),
+            // Checked before, so it appeared since then.
+            .NoClobber => return error.PathAlreadyExists,
             .Trash => {
                 const trash_path = try ctx.cwd.trash(ctx.arena, real_dest_path, dest_stat.kind);
                 undo.clobber_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
@@ -353,12 +427,18 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
                     undo.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trash_path);
                     if (!ctx.flag_silent) try ctx.reporter.pushWarning("trashed: {s} > $trash/{s}", .{ path_destinaton_backup, basename(trash_path) });
                 }
-                try ctx.cwd.move(real_dest_path, path_destinaton_backup);
+                try ctx.cwd.movePreserve(real_dest_path, path_destinaton_backup);
                 if (!ctx.flag_silent) try ctx.reporter.pushWarning("backup created: {s}", .{path_destinaton_backup});
             },
         }
     }
-    try ctx.cwd.move(src_path, real_dest_path);
+    if (case_only) {
+        // dest is src itself, which an exclusive rename would refuse.
+        try ctx.cwd.move(src_path, real_dest_path);
+    } else {
+        // Anything at dest by now was not there for the checks, so never replace it.
+        try ctx.cwd.movePreserve(src_path, real_dest_path);
+    }
     if (!ctx.flag_silent) {
         util.log("{s} > {s}", .{ src_path, real_dest_path });
     }
@@ -384,7 +464,7 @@ pub fn undoMove(ctx: *Context) !void {
 
     // Pre-flight: validate every restore target before moving anything.
     var preflight_ok = true;
-    for (files) |file| {
+    for (files, 0..) |file, file_index| {
         if (try ctx.cwd.statNoFollow(file.dest_path) == null) {
             try ctx.reporter.pushError("undo failed: dest file missing: ({s})", .{file.dest_path});
             preflight_ok = false;
@@ -407,7 +487,8 @@ pub fn undoMove(ctx: *Context) !void {
         // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
         if (dirname(file.src_path)) |parent| {
             const parent_stat = try ctx.cwd.stat(parent);
-            if (parent_stat == null or parent_stat.?.kind != .directory) {
+            const parent_exists = parent_stat != null and parent_stat.?.kind == .directory;
+            if (!parent_exists and !isRestoredBy(files[file_index + 1 ..], parent)) {
                 try ctx.reporter.pushError("undo failed: parent directory missing: ({s})", .{parent});
                 preflight_ok = false;
             }
@@ -432,7 +513,11 @@ pub fn undoMove(ctx: *Context) !void {
     while (index > 0) {
         index -= 1;
         const file = files[index];
-        try ctx.cwd.move(file.dest_path, file.src_path);
+        if (try isCaseOnlyRename(ctx, file.dest_path, file.src_path)) {
+            try ctx.cwd.move(file.dest_path, file.src_path);
+        } else {
+            try ctx.cwd.movePreserve(file.dest_path, file.src_path);
+        }
         const clobber = ClobberInfo{
             .clobber_trash_path = file.clobber_trash_path,
             .clobber_trashinfo_path = file.clobber_trashinfo_path,
@@ -446,6 +531,15 @@ pub fn undoMove(ctx: *Context) !void {
 
     // Remove the entry from the log only after successful undo.
     try MoveUndoLog.write(ctx.io, log_path, entries[0 .. entries.len - 1]);
+}
+
+/// true when undoing one of `files` brings back `dir`, as it does after `move a/x a dest/`
+fn isRestoredBy(files: []const MoveUndoData, dir: []const u8) bool {
+    for (files) |file| {
+        if (std.mem.eql(u8, dir, file.src_path)) return true;
+        if (WorkDir.isPathInside(dir, file.src_path)) return true;
+    }
+    return false;
 }
 
 const Context = struct {

@@ -614,7 +614,7 @@ test "trash clobber refuses when dest contains src" {
     defer result.deinit();
 
     try testing.expect(result.code != null and result.code.? != 0);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "dest contains src") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "clobbering dest would also remove src") != null);
     try testing.expect(util.fileExists(tmp.dir, "a/file"));
 }
 
@@ -700,4 +700,97 @@ test "copied dirs keep private permissions" {
 
     const stat = try tmp.dir.statFile(io, "out/sub", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
+}
+
+test "copies that would clobber a src, a backup or the cwd are refused before anything moves" {
+    try util.expectRefused(runCopyIsolated, &.{
+        .{ .files = &.{ "x/keep", "o/x" }, .cwd = "x", .args = &.{ "-t", "../o/x", "." }, .message = "current dir" },
+        .{ .files = &.{ "x/keep", "o/x" }, .cwd = "x", .args = &.{ "-b", "../o/x", "../x" }, .message = "current dir" },
+        .{ .files = &.{ "x/in/keep", "f" }, .cwd = "x/in", .args = &.{ "-t", "../../f", ".." }, .message = "current dir" },
+        .{ .files = &.{"f"}, .args = &.{ "-t", "f", "" }, .message = "dest is empty" },
+        // Backing up d/x would use the name s/x.backup~ is copied to.
+        .{ .files = &.{ "s/x", "s/x.backup~", "d/x" }, .args = &.{ "-mb", "s", "d" }, .message = "in the way" },
+        .{ .files = &.{ "x", "x.backup~" }, .args = &.{ "-b", "x.backup~", "x" }, .message = "also remove src" },
+        // The file s/a lands on the dir d/a, so all of d/a is clobbered, and s is in there.
+        .{ .files = &.{"d/a/s/a"}, .args = &.{ "-mt", "d/a/s", "d" }, .message = "also remove src" },
+        .{ .files = &.{ "a/f", "a/b/g" }, .args = &.{ "-dt", "a", "a/b" }, .message = "also remove src" },
+    });
+}
+
+test "backup of a whole dir is allowed when src holds a name.backup~ file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "s/y", "s/y.backup~", "d/y" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-db", "s", "d" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try util.expectFile(tmp.dir, "d/y", "s/y");
+    try util.expectFile(tmp.dir, "d/y.backup~", "s/y.backup~");
+    try util.expectFile(tmp.dir, "d.backup~/y", "d/y");
+}
+
+test "copying a file onto itself with other letter case is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFile(tmp.dir, "Foo", "data");
+    // Skip on case-sensitive filesystems, where foo is a different path.
+    if (!util.fileExists(tmp.dir, "foo")) return error.SkipZigTest;
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-t", "Foo", "foo" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try util.expectFile(tmp.dir, "Foo", "data");
+}
+
+test "merge accepts a src dir that has subdirs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a/sub/f", "b/g" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-m", "a", "b" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try util.expectFile(tmp.dir, "b/sub/f", "a/sub/f");
+    try util.expectFile(tmp.dir, "b/g", "b/g");
+}
+
+test "a usage error exits with 1" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result = runCopyIsolated(tmp.dir, &.{"only-one"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 1), result.code);
+}
+
+test "undo restores a clobbered dir after files were added to the copy" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "s/f", "d/f" }) |path| try util.writeFileWithParents(tmp.dir, path, path);
+    const copy_result = runCopyIsolated(tmp.dir, &.{ "-dt", "s", "d" });
+    defer copy_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), copy_result.code);
+    try util.writeFile(tmp.dir, "d/added", "added later");
+
+    const undo_result = runCopyIsolated(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try util.expectFile(tmp.dir, "d/f", "d/f");
+    try testing.expect(!util.fileExists(tmp.dir, "d/added"));
+    try testing.expect(std.mem.indexOf(u8, undo_result.stderr, "/d > $trash/d") != null);
+}
+
+test "a copy that fails after clobbering says where the old dest went" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src", "dest" }) |path| try util.writeFile(tmp.dir, path, path);
+    try tmp.dir.setFilePermissions(io, "src", .fromMode(0), .{});
+
+    const result = runCopyIsolated(tmp.dir, &.{ "-t", "src", "dest" });
+    defer result.deinit();
+    // Root ignores the mode, and then there is nothing to test.
+    if (result.code == 0) return error.SkipZigTest;
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "trashed: $trash/dest") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "copy failed, AccessDenied: (src)") != null);
 }

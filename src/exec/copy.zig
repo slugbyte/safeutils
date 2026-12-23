@@ -86,11 +86,17 @@ pub fn main(init: std.process.Init) !void {
 
     if (ctx.positionals.len <= 1) {
         logUsage();
-        return;
+        ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
     const src_input = ctx.positionals[0 .. ctx.positionals.len - 1];
     const dest_input = ctx.positionals[ctx.positionals.len - 1];
+
+    if (dest_input.len == 0) {
+        // "" would resolve to the cwd. It usually comes from an unset shell variable.
+        try ctx.reporter.pushError("dest is empty", .{});
+        ctx.reporter.EXIT_WITH_REPORT(1);
+    }
 
     const should_join_src_to_dest = try resolveDestination(&ctx, src_input, dest_input);
     if (ctx.reporter.isError()) {
@@ -114,6 +120,13 @@ pub fn main(init: std.process.Init) !void {
     try persistUndoLog(&ctx, copy_list, clobber_results, dir_created_list);
 
     ctx.reporter.EXIT_WITH_REPORT(0);
+}
+
+/// The queued warnings say where clobbered items went, which matters most when the copy
+/// that was going to take their place failed.
+fn exitCopyFailed(ctx: *Context, err: anyerror, src: []const u8) noreturn {
+    ctx.reporter.pushError("copy failed, {t}: ({s})", .{ err, src }) catch {};
+    ctx.reporter.EXIT_WITH_REPORT(1);
 }
 
 /// Resolve the destination path: check existence, create with --create,
@@ -249,9 +262,10 @@ fn expandSources(ctx: *Context, src_input: [][:0]const u8, dest_input: [:0]const
 /// Check for dir/merge constraint violations, conflicting destinations,
 /// and self-copy attempts.
 fn checkConflicts(ctx: *Context, copy_list: []const CopyItem, src_input: [][:0]const u8, should_join_src_to_dest: bool) !void {
+    // Walked children say nothing about src_input, so only count what was named.
     var dir_count: usize = 0;
     for (copy_list) |item| {
-        if (item.kind == .directory) dir_count += 1;
+        if (item.is_top and item.kind == .directory) dir_count += 1;
     }
 
     if (ctx.flag_dir_style == .Dir and ctx.flag_clobber_style != .NoClobber and !should_join_src_to_dest and src_input.len > 1) {
@@ -288,13 +302,78 @@ fn checkConflicts(ctx: *Context, copy_list: []const CopyItem, src_input: [][:0]c
             try ctx.reporter.pushError("item cannot be copied to itself: ({s})", .{item.src});
             continue;
         }
-        // Clobbering a dest that contains src would trash src before it is copied.
-        if (util.WorkDir.isPathInside(src_key, item.dest_key)) {
-            if (try ctx.cwd.statNoFollow(item.dest)) |dest_stat| {
-                const is_merge_dir = ctx.flag_dir_style == .Merge and dest_stat.kind == .directory and item.kind == .directory;
-                if (!is_merge_dir) {
-                    try ctx.reporter.pushError("dest contains src, clobbering dest would also remove src: ({s} > {s})", .{ item.src, item.dest });
-                }
+    }
+    if (ctx.reporter.isError()) return;
+    try checkClobberPaths(ctx, copy_list);
+}
+
+/// Clobbering moves things away before anything is copied. Refuse when that would move away
+/// a src or the cwd, or put a backup where another item is about to be copied.
+fn checkClobberPaths(ctx: *Context, copy_list: []const CopyItem) !void {
+    if (ctx.flag_clobber_style == .NoClobber) return;
+
+    // Resolved paths that clobber() will move away, mapped to the dest that causes it.
+    var moved_paths = std.StringHashMap([:0]const u8).init(ctx.arena);
+    var backup_paths = std.StringHashMap([:0]const u8).init(ctx.arena);
+    for (copy_list) |item| {
+        const dest_stat = try ctx.cwd.statNoFollow(item.dest) orelse continue;
+        // A dir comes before its children in the list. When it is moved away they go along,
+        // and no longer conflict on their own.
+        if (path.dirname(item.dest_key)) |parent_key| {
+            if (moved_paths.contains(parent_key)) {
+                try moved_paths.put(item.dest_key, item.dest);
+                continue;
+            }
+        }
+        const is_merge_dir = ctx.flag_dir_style == .Merge and dest_stat.kind == .directory and item.kind == .directory;
+        if (is_merge_dir) continue;
+
+        if (try ctx.cwd.isPathAroundCwd(item.dest_key)) {
+            try ctx.reporter.pushError("dest is or contains the current dir, add '/' to copy into it: ({s})", .{item.dest});
+        }
+        try moved_paths.put(item.dest_key, item.dest);
+        if (dest_stat.kind == .directory) {
+            // Case-insensitive file systems: srcs inside it resolve to the spelling on disk.
+            try moved_paths.put(try ctx.cwd.dir.realPathFileAlloc(ctx.io, item.dest, ctx.arena), item.dest);
+        }
+        if (ctx.flag_clobber_style == .Backup) {
+            const backup_key = try util.fmt(ctx.arena, "{s}.backup~", .{item.dest_key});
+            // What is there now is trashed to make room for the backup.
+            try moved_paths.put(backup_key, item.dest);
+            try backup_paths.put(backup_key, item.dest);
+        }
+
+        const src_stat = try ctx.cwd.statNoFollow(item.src) orelse continue;
+        const src_key = try ctx.cwd.resolvePath(ctx.arena, item.src);
+        if (src_stat.inode == dest_stat.inode and std.ascii.eqlIgnoreCase(src_key, item.dest_key)) {
+            try ctx.reporter.pushError("item cannot be copied to itself: ({s})", .{item.src});
+        }
+    }
+    if (moved_paths.count() == 0) return;
+
+    var top_src: []const u8 = "";
+    var top_src_key: []const u8 = "";
+    for (copy_list) |item| {
+        if (backup_paths.get(item.dest_key)) |dest| {
+            try ctx.reporter.pushError("the backup of ({s}) would be in the way of ({s}), use --trash", .{ dest, item.src });
+        }
+
+        // Children reuse the resolved top path. Their parents up to it were checked with it.
+        var src_key: []const u8 = undefined;
+        if (item.is_top) {
+            top_src = item.src;
+            top_src_key = try ctx.cwd.resolvePath(ctx.arena, item.src);
+            src_key = top_src_key;
+        } else {
+            src_key = try path.join(ctx.arena, &.{ top_src_key, std.mem.trimStart(u8, item.src[top_src.len..], "/") });
+        }
+        // Bounded by the number of path components.
+        var ancestor: ?[]const u8 = src_key;
+        while (ancestor) |key| : (ancestor = path.dirname(key)) {
+            if (!item.is_top and key.len <= top_src_key.len) break;
+            if (moved_paths.get(key)) |dest| {
+                try ctx.reporter.pushError("clobbering dest would also remove src: ({s} > {s})", .{ item.src, dest });
+                break;
             }
         }
     }
@@ -305,7 +384,8 @@ fn checkConflicts(ctx: *Context, copy_list: []const CopyItem, src_input: [][:0]c
 fn clobberDestinations(ctx: *Context, copy_list: []const CopyItem, dest_input: [:0]const u8) ![]ClobberInfo {
     var results = try std.ArrayList(ClobberInfo).initCapacity(ctx.arena, copy_list.len);
     for (copy_list) |item| {
-        try results.append(ctx.arena, try clobber(ctx, item.dest, item.kind));
+        const result = clobber(ctx, item.dest, item.kind) catch |err| exitCopyFailed(ctx, err, item.src);
+        try results.append(ctx.arena, result);
     }
 
     if (ctx.flag_create) {
@@ -321,19 +401,24 @@ fn performCopies(ctx: *Context, copy_list: []const CopyItem) ![]bool {
     var dir_created_list = try ctx.arena.alloc(bool, copy_list.len);
     for (copy_list, 0..) |item, i| {
         if (!ctx.flag_silent) util.log("{s} -> {s}", .{ item.src, item.dest });
-        dir_created_list[i] = false;
-        switch (item.kind) {
-            .file => try copyFile(ctx, item),
-            .directory => {
-                const existed = try ctx.cwd.exists(item.dest);
-                try copyDir(ctx, item);
-                dir_created_list[i] = !existed;
-            },
-            .sym_link => try copySymLink(ctx, item),
-            else => unreachable,
-        }
+        dir_created_list[i] = performCopy(ctx, item) catch |err| exitCopyFailed(ctx, err, item.src);
     }
     return dir_created_list;
+}
+
+/// Copy one item, true when that created a directory.
+fn performCopy(ctx: *Context, item: CopyItem) !bool {
+    switch (item.kind) {
+        .file => try copyFile(ctx, item),
+        .directory => {
+            const existed = try ctx.cwd.exists(item.dest);
+            try copyDir(ctx, item);
+            return !existed;
+        },
+        .sym_link => try copySymLink(ctx, item),
+        else => unreachable,
+    }
+    return false;
 }
 
 const CopyItem = struct {
@@ -404,7 +489,7 @@ pub fn clobber(ctx: *Context, clobber_path: []const u8, src_kind: std.Io.File.Ki
                         result.clobber_backup_trashinfo_path = try util.clobber_undo.trashinfoPathFor(ctx.arena, ctx.cwd, trashpath);
                         try ctx.reporter.pushWarning("trashed: $trash/{s}", .{path.basename(trashpath)});
                     }
-                    try ctx.cwd.move(clobber_path, backup_path);
+                    try ctx.cwd.movePreserve(clobber_path, backup_path);
                     try ctx.reporter.pushWarning("backup: {s}", .{backup_path});
                 }
             },
@@ -512,6 +597,8 @@ pub fn undoCopy(ctx: *Context) !void {
         const file = files[i];
         if (file.kind == .directory and file.dir_created) {
             ctx.cwd.dir.deleteDir(ctx.io, file.dest_path) catch |err| switch (err) {
+                // Already gone, or replaced by the user: nothing of ours is left to remove.
+                error.FileNotFound, error.NotDir => {},
                 error.DirNotEmpty => {
                     if (!ctx.flag_silent) util.log("warning: directory not empty, skipped: {s}", .{file.dest_path});
                 },
@@ -520,8 +607,11 @@ pub fn undoCopy(ctx: *Context) !void {
         }
     }
 
-    // Step 3: Reverse clobber for all items.
-    for (files) |file| {
+    // Step 3: Reverse clobber for all items, last one first.
+    i = files.len;
+    while (i > 0) {
+        i -= 1;
+        const file = files[i];
         const clobber_info = ClobberInfo{
             .clobber_trash_path = file.clobber_trash_path,
             .clobber_trashinfo_path = file.clobber_trashinfo_path,
@@ -530,6 +620,12 @@ pub fn undoCopy(ctx: *Context) !void {
             .clobber_backup_trashinfo_path = file.clobber_backup_trashinfo_path,
         };
         if (clobber_info.hasClobber()) {
+            // What is still at dest was put there after the copy. Stopping here would strand
+            // the original, so move the newer item to the trash.
+            if (try ctx.cwd.statNoFollow(file.dest_path)) |left_stat| {
+                const trash_path = try ctx.cwd.trash(ctx.arena, file.dest_path, left_stat.kind);
+                util.log("trashed: {s} > $trash/{s}", .{ file.dest_path, path.basename(trash_path) });
+            }
             try util.clobber_undo.execute(ctx.cwd, file.dest_path, clobber_info);
         }
     }
