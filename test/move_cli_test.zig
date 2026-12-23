@@ -937,10 +937,14 @@ test "undo refuses when another item took the name of the backup" {
     try util.expectFile(tmp.dir, "dest.backup~", "other");
 }
 
-test "macOS: srcs that differ only by letter case are refused before anything moves" {
+test "macOS: letter case does not hide an overlap between srcs and dests" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     try util.expectRefused(runMoveIsolated, &.{
         .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
         .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "-t", "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
+        .{ .files = &.{"dir/f"}, .args = &.{ "DIR", "dir/" }, .message = "into itself" },
+        // Backing up dir/DIR first would leave it moved away when the move then fails.
+        .{ .files = &.{"dir/dir/f"}, .args = &.{ "-b", "DIR", "dir/dir" }, .message = "into itself" },
+        .{ .files = &.{ "dir/f", "d/keep" }, .args = &.{ "DIR", "dir/f", "d/" }, .message = "moves before it" },
     });
 }

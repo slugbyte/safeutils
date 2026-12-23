@@ -347,22 +347,20 @@ fn checkClobberPaths(ctx: *Context, copy_list: []const CopyItem) !void {
         if (try ctx.cwd.isPathAroundCwd(item.dest_key)) {
             try ctx.reporter.pushError("dest is or contains the current dir, add '/' to copy into it: ({s})", .{item.dest});
         }
-        try moved_paths.put(item.dest_key, item.dest);
-        if (dest_stat.kind == .directory) {
-            // Case-insensitive file systems: srcs inside it resolve to the spelling on disk.
-            try moved_paths.put(try ctx.cwd.dir.realPathFileAlloc(ctx.io, item.dest, ctx.arena), item.dest);
+        const src_stat = try ctx.cwd.statNoFollow(item.src) orelse continue;
+        // The same symlink or file with other letter case. With more links it can be two names.
+        if (src_stat.inode == dest_stat.inode and src_stat.nlink == 1) {
+            try ctx.reporter.pushError("item cannot be copied to itself: ({s})", .{item.src});
+            continue;
         }
+        try moved_paths.put(item.dest_key, item.dest);
+        try moved_paths.put(try ctx.cwd.spelledOnDisk(ctx.arena, item.dest_key), item.dest);
         if (ctx.flag_clobber_style == .Backup) {
             const backup_key = try util.fmt(ctx.arena, "{s}.backup~", .{item.dest_key});
             // What is there now is trashed to make room for the backup.
             try moved_paths.put(backup_key, item.dest);
+            try moved_paths.put(try ctx.cwd.spelledOnDisk(ctx.arena, backup_key), item.dest);
             try backup_paths.put(backup_key, item.dest);
-        }
-
-        const src_stat = try ctx.cwd.statNoFollow(item.src) orelse continue;
-        const src_key = try ctx.cwd.resolvePath(ctx.arena, item.src);
-        if (src_stat.inode == dest_stat.inode and std.ascii.eqlIgnoreCase(src_key, item.dest_key)) {
-            try ctx.reporter.pushError("item cannot be copied to itself: ({s})", .{item.src});
         }
     }
     if (moved_paths.count() == 0) return;
@@ -378,7 +376,7 @@ fn checkClobberPaths(ctx: *Context, copy_list: []const CopyItem) !void {
         var src_key: []const u8 = undefined;
         if (item.is_top) {
             top_src = item.src;
-            top_src_key = try ctx.cwd.resolvePath(ctx.arena, item.src);
+            top_src_key = try ctx.cwd.spelledOnDisk(ctx.arena, try ctx.cwd.resolvePath(ctx.arena, item.src));
             src_key = top_src_key;
         } else {
             src_key = try path.join(ctx.arena, &.{ top_src_key, std.mem.trimStart(u8, item.src[top_src.len..], "/") });

@@ -479,6 +479,26 @@ pub fn resolvePath(self: WorkDir, arena: Allocator, path: []const u8) ![]const u
     return self.resolveParent(arena, try self.absolutePathZ(arena, path));
 }
 
+/// `resolved_path` (see resolvePath) the way the disk spells it, or unchanged when that can't
+/// be found out. On a case-insensitive file system `foo` also opens `Foo`, but the resolved
+/// paths of the things inside it all say `Foo`.
+pub fn spelledOnDisk(self: WorkDir, arena: Allocator, resolved_path: []const u8) ![]const u8 {
+    const stat_or_null = self.statNoFollow(resolved_path) catch return resolved_path;
+    const path_stat = stat_or_null orelse return resolved_path;
+    const is_known = switch (path_stat.kind) {
+        .directory => true,
+        // With hard links the answer could be the name of another link.
+        .file => path_stat.nlink == 1,
+        else => false,
+    };
+    if (!is_known) return resolved_path;
+    return self.dir.realPathFileAlloc(self.io, resolved_path, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // It has to be opened for this, which its mode may not allow.
+        else => return resolved_path,
+    };
+}
+
 /// true when `path` is strictly below `dir` (lexical, component boundary)
 pub fn isPathInside(path: []const u8, dir: []const u8) bool {
     const dir_trimmed = std.mem.trimEnd(u8, dir, "/");

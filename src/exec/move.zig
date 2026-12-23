@@ -133,8 +133,9 @@ pub fn main(init: std.process.Init) !void {
             }
 
             // A case-only rename on a case-insensitive fs: dest "exists" but is src itself,
-            // so skip the clobber checks; clobbering would trash src.
-            const case_only = try isCaseOnlyRename(&ctx, src_path, dest_path);
+            // so skip the clobber checks; clobbering would trash src. With a trailing '/' it is a
+            // move into dest, which for `move Foo foo/` means into itself.
+            const case_only = !util.endsWith(dest_path, "/") and try isCaseOnlyRename(&ctx, src_path, dest_path);
 
             // CHECK DEST AND CLOBBER
             if (case_only) {} else if (try ctx.cwd.statNoFollow(dest_path)) |dest_stat| {
@@ -263,11 +264,11 @@ pub fn main(init: std.process.Init) !void {
 fn checkMovePair(ctx: *Context, src_path: []const u8, real_dest_path: []const u8) !void {
     const src_resolved = try ctx.cwd.resolvePath(ctx.arena, src_path);
     const dest_resolved = try ctx.cwd.resolvePath(ctx.arena, real_dest_path);
-    if (WorkDir.isPathInside(dest_resolved, src_resolved)) {
+    if (WorkDir.isPathInside(dest_resolved, try ctx.cwd.spelledOnDisk(ctx.arena, src_resolved))) {
         try ctx.reporter.pushError("cannot move a directory into itself: ({s} > {s})", .{ src_path, real_dest_path });
     }
     const src_stat = try ctx.cwd.statNoFollow(src_path) orelse return;
-    if (WorkDir.isPathInside(src_resolved, try dirSpelledOnDisk(ctx, dest_resolved))) {
+    if (WorkDir.isPathInside(src_resolved, try ctx.cwd.spelledOnDisk(ctx.arena, dest_resolved))) {
         try ctx.reporter.pushError("dest contains src, clobbering dest would also remove src: ({s} > {s})", .{ src_path, real_dest_path });
     }
     if (ctx.flag_clobber_style == .Backup) {
@@ -277,7 +278,7 @@ fn checkMovePair(ctx: *Context, src_path: []const u8, real_dest_path: []const u8
             backup_stat.inode == src_stat.inode and backup_stat.kind == src_stat.kind
         else
             false;
-        if (is_src or WorkDir.isPathInside(src_resolved, try dirSpelledOnDisk(ctx, backup_resolved))) {
+        if (is_src or WorkDir.isPathInside(src_resolved, try ctx.cwd.spelledOnDisk(ctx.arena, backup_resolved))) {
             try ctx.reporter.pushError("dest's backup path is or contains src, backing up dest would trash src: ({s})", .{src_path});
         }
     }
@@ -292,14 +293,6 @@ fn checkMovePair(ctx: *Context, src_path: []const u8, real_dest_path: []const u8
     }
 }
 
-/// `resolved_path` the way the disk spells it when it is a dir, else unchanged. The paths
-/// of things inside it are spelled that way, also on a case-insensitive file system.
-fn dirSpelledOnDisk(ctx: *Context, resolved_path: []const u8) ![]const u8 {
-    const stat = try ctx.cwd.statNoFollow(resolved_path) orelse return resolved_path;
-    if (stat.kind != .directory) return resolved_path;
-    return ctx.cwd.dir.realPathFileAlloc(ctx.io, resolved_path, ctx.arena);
-}
-
 /// Push errors for srcs that would be gone by the time it is their turn: because a dir
 /// that holds them moves first, or because the dest of another src is clobbered.
 fn checkSourceOverlap(ctx: *Context, src_path_list: []const [:0]const u8, dest_path: []const u8) !void {
@@ -309,16 +302,16 @@ fn checkSourceOverlap(ctx: *Context, src_path_list: []const [:0]const u8, dest_p
         const real_dest_path = try util.fmt(ctx.arena, "{s}{s}", .{ dest_path, basename(src_path) });
         if (try ctx.cwd.statNoFollow(real_dest_path) == null) continue;
         const dest_resolved = try ctx.cwd.resolvePath(ctx.arena, real_dest_path);
-        try clobbered_paths.put(try dirSpelledOnDisk(ctx, dest_resolved), src_path);
+        try clobbered_paths.put(try ctx.cwd.spelledOnDisk(ctx.arena, dest_resolved), src_path);
         if (ctx.flag_clobber_style == .Backup) {
             const backup_resolved = try util.fmt(ctx.arena, "{s}.backup~", .{dest_resolved});
-            try clobbered_paths.put(try dirSpelledOnDisk(ctx, backup_resolved), src_path);
+            try clobbered_paths.put(try ctx.cwd.spelledOnDisk(ctx.arena, backup_resolved), src_path);
         }
     }
 
     var earlier_srcs = std.StringHashMap([]const u8).init(ctx.arena);
     for (src_path_list) |src_path| {
-        const src_resolved = try ctx.cwd.resolvePath(ctx.arena, src_path);
+        const src_resolved = try ctx.cwd.spelledOnDisk(ctx.arena, try ctx.cwd.resolvePath(ctx.arena, src_path));
         // Bounded by the number of path components.
         var ancestor: ?[]const u8 = src_resolved;
         while (ancestor) |key| : (ancestor = dirname(key)) {

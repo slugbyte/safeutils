@@ -796,10 +796,13 @@ test "a copy that fails after clobbering says where the old dest went" {
     try testing.expect(std.mem.indexOf(u8, result.stderr, "copy failed, AccessDenied: (src)") != null);
 }
 
-test "macOS: srcs that differ only by letter case are refused before anything is copied" {
+test "macOS: letter case does not hide an overlap between srcs and dests" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     try util.expectRefused(runCopyIsolated, &.{
         .{ .files = &.{ "a/Foo", "b/foo", "d/keep" }, .args = &.{ "a/Foo", "b/foo", "d/" }, .message = "upper/lower case" },
+        .{ .files = &.{"\u{e9}"}, .args = &.{ "-t", "\u{c9}", "\u{e9}" }, .message = "copied to itself" },
+        .{ .files = &.{ "x", "x.backup~/f" }, .args = &.{ "-b", "x.backup~/f", "X" }, .message = "also remove src" },
+        .{ .files = &.{"a/b/f"}, .args = &.{ "-dt", "a/b", "A/B/F" }, .message = "also remove src" },
     });
 }
 
