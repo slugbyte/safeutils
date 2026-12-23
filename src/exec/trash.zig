@@ -133,8 +133,23 @@ pub fn main(init: std.process.Init) !void {
     var undo_files = std.ArrayList(UndoData).empty;
     var success_count: usize = 0;
     var fail_count: usize = 0;
-    for (ctx.positionals) |path| {
-        const stat = try ctx.cwd.statNoFollow(path) orelse {
+    for (ctx.positionals) |path_input| {
+        // `link/` names the dir behind the symlink, and trashing that would leave the link
+        // dangling. Tab completion adds the slash, so take it as the link itself.
+        const path = trimTrailingSlashes(path_input);
+        const basename = std.fs.path.basename(path);
+        if (std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) {
+            fail_count +|= 1;
+            try ctx.reporter.pushWarning("refusing to trash '.' or '..': ({s})", .{path_input});
+            continue;
+        }
+
+        const stat_or_null = ctx.cwd.statNoFollow(path) catch |err| {
+            fail_count +|= 1;
+            try ctx.reporter.pushWarning("{t}, unable to trash: ({s})", .{ err, path });
+            continue;
+        };
+        const stat = stat_or_null orelse {
             try ctx.reporter.pushWarning("file not found: ({s})", .{path});
             continue;
         };
@@ -143,7 +158,13 @@ pub fn main(init: std.process.Init) !void {
         const original_path = try ctx.cwd.absolutePathZ(ctx.arena, path);
 
         const trash_path = ctx.cwd.trashAt(ctx.arena, ctx.trash_paths, path, stat.kind) catch |err| switch (err) {
-            else => ctx.reporter.PANIC_WITH_REPORT("unexpected error: {t}", .{err}),
+            error.OutOfMemory => return err,
+            // One item that can't be trashed (permissions, name length) must not stop the rest.
+            else => {
+                fail_count +|= 1;
+                try ctx.reporter.pushWarning("{t}, unable to trash: ({s})", .{ err, path });
+                continue;
+            },
             error.TrashFileKindNotSupported => {
                 fail_count +|= 1;
                 try ctx.reporter.pushWarning("trash does not support '{t}' files, unable to trash: ({s})", .{ stat.kind, path });
@@ -163,12 +184,7 @@ pub fn main(init: std.process.Init) !void {
 
         // Record undo metadata for this file.
         const abs_trash_path = try ctx.cwd.absolutePathZ(ctx.arena, trash_path);
-        // not every trashed item gets a .trashinfo (macOS: items on other volumes)
-        const trashinfo_path = try util.trashinfo.filepathAt(ctx.arena, ctx.trash_paths.info_dir, std.fs.path.basename(trash_path));
-        const abs_trashinfo_path: []const u8 = if (try ctx.cwd.statNoFollow(trashinfo_path) != null)
-            try ctx.cwd.absolutePathZ(ctx.arena, trashinfo_path)
-        else
-            "";
+        const abs_trashinfo_path = try ctx.cwd.trashinfoPathAt(ctx.arena, ctx.trash_paths, trash_path);
         const trashed_stat = try ctx.cwd.statNoFollow(abs_trash_path);
         try undo_files.append(ctx.arena, .{
             .original_path = original_path,
@@ -192,14 +208,17 @@ pub fn main(init: std.process.Init) !void {
 
     // Only persist undo log when the entire command succeeded.
     if (status == 0 and undo_files.items.len > 0) {
-        const log_path = util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "trash-undo.zon") catch null;
-        if (log_path) |path| {
-            const was_reset = TrashUndoLog.appendAndSave(ctx.arena, ctx.io, path, undo_files.items) catch false;
-            if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
-        }
+        TrashUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "trash-undo.zon", undo_files.items);
     }
 
     ctx.reporter.EXIT_WITH_REPORT(status);
+}
+
+/// `path` without trailing slashes, "/" stays "/"
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return path[0..@min(path.len, 1)];
+    return trimmed;
 }
 
 pub const RevertInfo = struct {
@@ -397,10 +416,28 @@ pub fn revertTrash(ctx: *Context, trash_name: []const u8) !void {
         try ctx.reporter.pushError("revert dest already exists: ({s})", .{revert_info.revert_path});
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
+    // The trash spec stores a relative path in the trash of another volume. Taking it as
+    // relative to the cwd would restore to a place the item never was.
+    if (!std.fs.path.isAbsolute(revert_info.revert_path)) {
+        try ctx.reporter.pushError("trashinfo Path= is not absolute: ({s}), use --fetch instead", .{revert_info.revert_path});
+        ctx.reporter.EXIT_WITH_REPORT(1);
+    }
+    if (std.fs.path.dirname(revert_info.revert_path)) |parent| {
+        if (!try isDir(ctx, parent)) {
+            try ctx.reporter.pushError("revert parent directory missing: ({s}), create it or use --fetch", .{parent});
+            ctx.reporter.EXIT_WITH_REPORT(1);
+        }
+    }
     try ctx.cwd.move(revert_info.trash_path, revert_info.revert_path);
     try ctx.cwd.dir.deleteFile(ctx.io, revert_info.trashinfo_path);
     util.log("restored: {s}", .{revert_info.revert_path});
     return;
+}
+
+/// true when `path` is a dir. Follows symlinks: a parent like /tmp is one on macOS.
+fn isDir(ctx: *Context, path: []const u8) !bool {
+    const stat = try ctx.cwd.stat(path) orelse return false;
+    return stat.kind == .directory;
 }
 
 /// trash_name gets basenamed, so it can be a path (but the dirname will be ignored).
@@ -474,7 +511,7 @@ pub fn undoTrash(ctx: *Context) !void {
 
     // Pre-flight: validate every restore target before moving anything.
     var preflight_ok = true;
-    for (files) |file| {
+    for (files, 0..) |file, index| {
         if (try ctx.cwd.statNoFollow(file.trash_path)) |trash_stat| {
             if (file.inode) |inode| {
                 if (inode != @as(u64, @intCast(trash_stat.inode))) {
@@ -490,10 +527,8 @@ pub fn undoTrash(ctx: *Context) !void {
             try ctx.reporter.pushError("undo failed: original path already exists: ({s})", .{file.original_path});
             preflight_ok = false;
         }
-        // Follow symlinks: a parent like /tmp is a symlink on macOS and is still a dir.
         if (std.fs.path.dirname(file.original_path)) |parent| {
-            const parent_stat = try ctx.cwd.stat(parent);
-            if (parent_stat == null or parent_stat.?.kind != .directory) {
+            if (!try isDir(ctx, parent) and !isRestoredBy(files[index + 1 ..], parent)) {
                 try ctx.reporter.pushError("undo failed: parent directory missing: ({s})", .{parent});
                 preflight_ok = false;
             }
@@ -503,8 +538,12 @@ pub fn undoTrash(ctx: *Context) !void {
         ctx.reporter.EXIT_WITH_REPORT(1);
     }
 
-    // Execute: restore each file to its original location.
-    for (files) |file| {
+    // Execute: restore each file to its original location. In reverse order, so a dir that
+    // was trashed after one of its children is back before that child.
+    var restore_index = files.len;
+    while (restore_index > 0) {
+        restore_index -= 1;
+        const file = files[restore_index];
         try ctx.cwd.move(file.trash_path, file.original_path);
         if (file.trashinfo_path.len > 0) {
             ctx.cwd.dir.deleteFile(ctx.io, file.trashinfo_path) catch {};
@@ -514,6 +553,15 @@ pub fn undoTrash(ctx: *Context) !void {
 
     // Remove the entry from the log only after successful undo.
     try TrashUndoLog.write(ctx.io, log_path, entries[0 .. entries.len - 1]);
+}
+
+/// true when restoring one of `files` brings back `dir`
+fn isRestoredBy(files: []const UndoData, dir: []const u8) bool {
+    for (files) |file| {
+        if (std.mem.eql(u8, dir, file.original_path)) return true;
+        if (WorkDir.isPathInside(dir, file.original_path)) return true;
+    }
+    return false;
 }
 
 /// POSIX single-quote `value` (`'` becomes `'\''`). fish accepts the same form.
@@ -546,15 +594,13 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
 
     var fzf_option_list = std.ArrayList(u8).empty;
     var iter = trash_dir.iterate();
-    fill_fzf_option_list: while (try iter.next(ctx.io)) |entry| {
-        // filter out files with non ascii names (this one had me stumped for a while)
-        for (entry.name) |char| {
-            if (!std.ascii.isAscii(char)) continue :fill_fzf_option_list;
-        }
+    while (try iter.next(ctx.io)) |entry| {
+        // fzf does not print bytes that are not UTF-8 back unchanged, so the selected name
+        // would not be found. macOS puts non-ASCII in its own screenshot names, keep those.
+        if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
 
-        const trashinfo_path = try util.trashinfo.filepathAt(ctx.arena, ctx.trash_paths.info_dir, entry.name);
-
-        if (try ctx.cwd.exists(trashinfo_path)) {
+        const trashinfo_path = try ctx.cwd.trashinfoPathAt(ctx.arena, ctx.trash_paths, entry.name);
+        if (trashinfo_path.len > 0) {
             // skip stale macOS trashinfo, its item is gone and a new one took the name
             if (builtin.os.tag == .macos) {
                 const trash_entry_path = try std.fs.path.join(ctx.arena, &.{ ctx.trash_paths.files_dir, entry.name });
@@ -563,7 +609,8 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
                 if (trashinfo.isStaleFor(trash_stat)) continue;
             }
             try fzf_option_list.appendSlice(ctx.arena, entry.name);
-            try fzf_option_list.append(ctx.arena, '\n');
+            // A name can hold a newline, but never a NUL.
+            try fzf_option_list.append(ctx.arena, 0);
         }
     }
 
@@ -609,6 +656,8 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
         .args = &.{
             "fzf",
             "-m",
+            "--read0",
+            "--print0",
             "--style",
             "minimal",
             "--prompt",
@@ -619,11 +668,11 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
             preview_window,
         },
     });
-    try child.stdin.?.writeStreamingAll(ctx.io, std.mem.trimEnd(u8, fzf_option_list.items, "\n"));
+    try child.stdin.?.writeStreamingAll(ctx.io, std.mem.trimEnd(u8, fzf_option_list.items, &.{0}));
     child.stdin.?.close(ctx.io);
     child.stdin = null;
     var child_stdout_reader = child.stdout.?.readerStreaming(ctx.io, &.{});
-    const revert_path_raw = child_stdout_reader.interface.allocRemaining(ctx.arena, .limited(MAX_FZF_SELECTION_BYTES)) catch |err| switch (err) {
+    const selection = child_stdout_reader.interface.allocRemaining(ctx.arena, .limited(MAX_FZF_SELECTION_BYTES)) catch |err| switch (err) {
         error.ReadFailed => return child_stdout_reader.err.?,
         error.StreamTooLong => {
             try ctx.reporter.pushError(
@@ -634,7 +683,6 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
         },
         else => return err,
     };
-    const revert_path = util.trim(revert_path_raw);
     const term = try child.wait(ctx.io);
 
     switch (term) {
@@ -654,11 +702,8 @@ pub fn fzfTrash(ctx: *Context, fzf_mode: FZFMode) !void {
         },
     }
 
-    if (revert_path.len == 0) {
-        return;
-    }
-
-    var iter_path = std.mem.splitScalar(u8, revert_path, '\n');
+    // Not trimmed: a name can begin or end with a space.
+    var iter_path = std.mem.tokenizeScalar(u8, selection, 0);
     while (iter_path.next()) |p| {
         switch (fzf_mode) {
             .Fetch => try fetchTrash(ctx, p),
@@ -721,21 +766,22 @@ const Context = struct {
             try result.reporter.pushError("--undo, --prune, --revert, --fetch, --revert-fzf, --fetch-fzf, and --fzf-preview are mutually exclusive", .{});
         }
 
+        // These used to be ignored, which looked like they were restored too.
+        const takes_no_positionals = result.flag_revert != null or result.flag_fetch != null or
+            result.flag_revert_fzf or result.flag_fetch_fzf or result.flag_fzf_preview != null;
+        if (takes_no_positionals and result.positionals.len > 0) {
+            try result.reporter.pushError("unexpected argument: ({s}), --revert and --fetch take one trash file", .{result.positionals[0]});
+        }
+
         result.trash_paths = util.trash_paths.resolve(arena, process.environ_map, .{
             .cli_trash_dir = result.flag_trash_dir,
             .cli_trash_info_dir = result.flag_trash_info_dir,
-        }) catch |err| {
-            if (builtin.os.tag == .linux) {
-                switch (err) {
-                    error.InvalidTrashFilesDir => {
-                        try result.reporter.pushError("--trash-dir must include a parent directory", .{});
-                    },
-                    else => return err,
-                }
-            } else {
-                return err;
-            }
-            return result;
+        }) catch |err| switch (err) {
+            error.InvalidTrashFilesDir => {
+                try result.reporter.pushError("--trash-dir must include a parent directory", .{});
+                return result;
+            },
+            else => return err,
         };
         return result;
     }
@@ -789,6 +835,9 @@ const Context = struct {
                         .@"--prune" => self.flag_prune = true,
                         .F, .@"--fetch-fzf" => self.flag_fetch_fzf = true,
                         .f, .@"--fetch" => {
+                            if (self.flag_fetch != null) {
+                                try self.reporter.pushError("--fetch can only be used once", .{});
+                            }
                             self.flag_fetch = iter.next();
                             if (self.flag_fetch == null) {
                                 try self.reporter.pushError("--fetch value missing", .{});
@@ -796,6 +845,9 @@ const Context = struct {
                         },
                         .R, .@"--revert-fzf" => self.flag_revert_fzf = true,
                         .r, .@"--revert" => {
+                            if (self.flag_revert != null) {
+                                try self.reporter.pushError("--revert can only be used once", .{});
+                            }
                             self.flag_revert = iter.next();
                             if (self.flag_revert == null) {
                                 try self.reporter.pushError("--revert value missing", .{});

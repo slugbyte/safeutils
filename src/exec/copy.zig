@@ -111,7 +111,7 @@ pub fn main(init: std.process.Init) !void {
     const dir_created_list = try performCopies(&ctx, copy_list);
 
     // Persist undo log on success.
-    persistUndoLog(&ctx, copy_list, clobber_results, dir_created_list);
+    try persistUndoLog(&ctx, copy_list, clobber_results, dir_created_list);
 
     ctx.reporter.EXIT_WITH_REPORT(0);
 }
@@ -348,7 +348,7 @@ const CopyItem = struct {
 
 inline fn copyFile(ctx: *Context, item: CopyItem) !void {
     util.assert(item.kind == .file);
-    try ctx.cwd.dir.copyFile(item.src, ctx.cwd.dir, item.dest, ctx.io, .{});
+    try ctx.cwd.copyFile(item.src, item.dest);
 }
 
 inline fn copySymLink(ctx: *Context, item: CopyItem) !void {
@@ -422,14 +422,14 @@ fn toCopyUndoKind(kind: std.Io.File.Kind) CopyUndoKind {
     };
 }
 
-fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: []const ClobberInfo, dir_created_list: []const bool) void {
+fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: []const ClobberInfo, dir_created_list: []const bool) !void {
     util.assert(copy_list.len == clobber_results.len);
     util.assert(copy_list.len == dir_created_list.len);
-    var undo_list = std.ArrayList(CopyUndoData).initCapacity(ctx.arena, copy_list.len) catch return;
+    var undo_list = try std.ArrayList(CopyUndoData).initCapacity(ctx.arena, copy_list.len);
     for (copy_list, 0..) |item, i| {
-        const abs_dest = ctx.cwd.absolutePathZ(ctx.arena, item.dest) catch return;
+        const abs_dest = try ctx.cwd.absolutePathZ(ctx.arena, item.dest);
         const cr = clobber_results[i];
-        undo_list.append(ctx.arena, .{
+        try undo_list.append(ctx.arena, .{
             .dest_path = abs_dest,
             .kind = toCopyUndoKind(item.kind),
             .dir_created = dir_created_list[i],
@@ -438,11 +438,9 @@ fn persistUndoLog(ctx: *Context, copy_list: []const CopyItem, clobber_results: [
             .clobber_backup_path = cr.clobber_backup_path,
             .clobber_backup_trash_path = cr.clobber_backup_trash_path,
             .clobber_backup_trashinfo_path = cr.clobber_backup_trashinfo_path,
-        }) catch return;
+        });
     }
-    const log_path = util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "copy-undo.zon") catch return;
-    const was_reset = CopyUndoLog.appendAndSave(ctx.arena, ctx.io, log_path, undo_list.items) catch false;
-    if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
+    CopyUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "copy-undo.zon", undo_list.items);
 }
 
 pub fn undoCopy(ctx: *Context) !void {

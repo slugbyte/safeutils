@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const fs = std.fs;
 const test_config = @import("test_config");
@@ -26,11 +27,15 @@ fn runTrashWithEnv(cwd_dir: std.Io.Dir, args: []const []const u8, env_overrides:
 }
 
 fn runTrashViaScript(cwd_dir: std.Io.Dir, shell_command: []const u8) !util.CliResult {
-    const argv = [_][]const u8{ "script", "-qfec", shell_command, "/dev/null" };
+    // util-linux and BSD script take the command in different places.
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .linux => &.{ "script", "-qfec", shell_command, "/dev/null" },
+        else => &.{ "script", "-q", "/dev/null", "sh", "-c", shell_command },
+    };
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
     util.applySandboxEnv(&env_map);
-    return util.runArgv(&argv, cwd_dir, &env_map) catch |err| switch (err) {
+    return util.runArgv(argv, cwd_dir, &env_map) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
@@ -354,8 +359,6 @@ test "TEST: env trash dir derives info sibling when info env missing" {
 }
 
 test "TEST: invalid --trash-dir without parent errors" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1056,4 +1059,218 @@ test "TEST: a custom trash dir gets its own info dir next to it" {
     try testing.expectEqual(@as(?u8, 0), result.code);
     try testing.expect(util.fileExists(tmp.dir, "custom/files/c.txt"));
     try testing.expect(util.fileExists(tmp.dir, "custom/info/c.txt.trashinfo"));
+}
+
+/// Check whether the isolated trash holds an item called `name`, dangling symlinks included.
+fn expectTrashed(dir: std.Io.Dir, name: []const u8, expected: bool) !void {
+    const path = try std.fs.path.join(testing.allocator, &.{ util.trash_files_dir, name });
+    defer testing.allocator.free(path);
+    const exists = if (dir.statFile(io, path, .{ .follow_symlinks = false })) |_| true else |_| false;
+    try testing.expectEqual(expected, exists);
+}
+
+fn expectFile(dir: std.Io.Dir, path: []const u8, expected: []const u8) !void {
+    const content = try util.readFile(dir, path);
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings(expected, content);
+}
+
+test "TEST: an item that can't be trashed does not stop the ones after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "readonly", .default_dir);
+    for ([_][]const u8{ "first", "readonly/stuck", "last" }) |name| try util.writeFile(tmp.dir, name, name);
+    try tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o500), .{});
+    defer tmp.dir.setFilePermissions(io, "readonly", .fromMode(0o700), .{}) catch {};
+
+    const result = runTrash(tmp.dir, &.{ "first", "readonly/stuck", "last" });
+    defer result.deinit();
+    // Root ignores the mode, and then there is nothing to test.
+    if (result.code == 0) return error.SkipZigTest;
+    try testing.expectEqual(@as(?u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "unable to trash: (readonly/stuck)") != null);
+    try expectFile(tmp.dir, "readonly/stuck", "readonly/stuck");
+    try expectTrashed(tmp.dir, "first", true);
+    try expectTrashed(tmp.dir, "last", true);
+}
+
+test "TEST: a name too long for a .trashinfo is still trashed and undone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long_name: [250]u8 = @splat('n');
+    for ([_][]const u8{ "one", &long_name, "two" }) |name| try util.writeFile(tmp.dir, name, name);
+
+    const result = runTrash(tmp.dir, &.{ "one", &long_name, "two" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try expectTrashed(tmp.dir, &long_name, true);
+
+    const undo_result = runTrash(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    for ([_][]const u8{ "one", &long_name, "two" }) |name| try expectFile(tmp.dir, name, name);
+}
+
+test "TEST: undo restores a child and its parent trashed by one command" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "parent/sub");
+    try util.writeFile(tmp.dir, "parent/sub/child", "child");
+    try util.writeFile(tmp.dir, "parent/other", "other");
+
+    const result = runTrash(tmp.dir, &.{ "parent/sub/child", "parent" });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+
+    const undo_result = runTrash(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try expectFile(tmp.dir, "parent/sub/child", "child");
+    try expectFile(tmp.dir, "parent/other", "other");
+}
+
+test "TEST: a trailing slash on a symlink trashes the link, not the dir behind it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "real", .default_dir);
+    try util.writeFile(tmp.dir, "real/f", "f");
+    try tmp.dir.symLink(io, "real", "link", .{});
+
+    const result = runTrash(tmp.dir, &.{"link/"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try expectFile(tmp.dir, "real/f", "f");
+    try testing.expect(!util.dirExists(tmp.dir, "link"));
+
+    const undo_result = runTrash(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try expectFile(tmp.dir, "link/f", "f");
+}
+
+test "TEST: trashing . or .. is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outer/inner");
+    var inner = try tmp.dir.openDir(io, "outer/inner", .{});
+    defer inner.close(io);
+
+    for ([_][]const u8{ ".", "..", "./", "../../outer/." }) |path| {
+        // A sandboxed trash outside the dirs under test, in case one of them is trashed.
+        const result = runTrashWithEnv(inner, &.{path}, &.{});
+        defer result.deinit();
+        try testing.expectEqual(@as(?u8, 1), result.code);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "refusing to trash") != null);
+        try testing.expect(util.dirExists(tmp.dir, "outer/inner"));
+    }
+}
+
+test "TEST: trashinfo and undo get the real place of a path with .. after a symlink" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other/dir");
+    try tmp.dir.symLink(io, "../other/dir", "work/link", .{});
+    try util.writeFile(tmp.dir, "work/f", "here");
+    try util.writeFile(tmp.dir, "other/f", "other");
+
+    const result = runTrash(tmp.dir, &.{"work/link/../f"});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try expectFile(tmp.dir, "work/f", "here");
+    try testing.expect(!util.fileExists(tmp.dir, "other/f"));
+
+    const undo_result = runTrash(tmp.dir, &.{"--undo"});
+    defer undo_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), undo_result.code);
+    try expectFile(tmp.dir, "other/f", "other");
+}
+
+test "TEST: revert and fetch reject extra arguments and a repeated flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b" }) |name| try util.writeFile(tmp.dir, name, name);
+    const trash_result = runTrash(tmp.dir, &.{ "a", "b" });
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    const arg_lists = [_][]const []const u8{
+        &.{ "--revert", "a", "b" },
+        &.{ "--fetch", "a", "b" },
+        &.{ "-r", "a", "-r", "b" },
+        &.{ "-f", "a", "-f", "b" },
+        &.{ "--fetch-fzf", "a" },
+    };
+    for (arg_lists) |args| {
+        const result = runTrash(tmp.dir, args);
+        defer result.deinit();
+        try testing.expectEqual(@as(?u8, 1), result.code);
+        try expectTrashed(tmp.dir, "a", true);
+        try expectTrashed(tmp.dir, "b", true);
+    }
+}
+
+test "TEST: revert says when the parent dir is missing or the path is relative" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "gone", .default_dir);
+    try util.writeFile(tmp.dir, "gone/f", "f");
+    const trash_result = runTrash(tmp.dir, &.{"gone/f"});
+    defer trash_result.deinit();
+    try tmp.dir.deleteDir(io, "gone");
+
+    const missing = runTrash(tmp.dir, &.{ "--revert", "f" });
+    defer missing.deinit();
+    try testing.expectEqual(@as(?u8, 1), missing.code);
+    try testing.expect(std.mem.indexOf(u8, missing.stderr, "parent directory missing") != null);
+
+    try util.writeFile(tmp.dir, util.trash_info_dir ++ "/f.trashinfo", "[Trash Info]\nPath=f\n");
+    const relative = runTrash(tmp.dir, &.{ "--revert", "f" });
+    defer relative.deinit();
+    try testing.expectEqual(@as(?u8, 1), relative.code);
+    try testing.expect(std.mem.indexOf(u8, relative.stderr, "is not absolute") != null);
+    try expectTrashed(tmp.dir, "f", true);
+}
+
+test "TEST: an empty trash dir var counts as unset" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try util.writeFile(tmp.dir, "f", "f");
+    // The info dir then follows the trash dir instead of being the cwd.
+    const result = runTrashWithEnv(tmp.dir, &.{ "--trash-dir", "custom/files", "f" }, &.{
+        .{ .key = "SAFEUTILS_TRASH_INFO_DIR", .value = "" },
+    });
+    defer result.deinit();
+    try testing.expectEqual(@as(?u8, 0), result.code);
+    try testing.expect(util.fileExists(tmp.dir, "custom/info/f.trashinfo"));
+}
+
+test "TEST: fzf restores names with spaces at the ends, newlines and non-ASCII" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The last is the narrow no-break space of a macOS screenshot name.
+    const names = [_][]const u8{ " spaces ", "new\nline", "shot 10.20\u{202f}AM.png" };
+    for (names) |name| try util.writeFile(tmp.dir, name, name);
+    // Decoys that a trimmed or split name would restore instead.
+    for ([_][]const u8{ "spaces", "new", "line" }) |name| try util.writeFile(tmp.dir, name, "decoy");
+    const trash_result = runTrash(tmp.dir, &names);
+    defer trash_result.deinit();
+    try testing.expectEqual(@as(?u8, 0), trash_result.code);
+
+    // Selects everything it is given.
+    try util.writeExecutable(tmp.dir, "fzf", "#!/bin/sh\nexec cat\n");
+    const tmp_abs = try util.realpathAlloc(tmp.dir);
+    defer testing.allocator.free(tmp_abs);
+    const shell_command = try std.fmt.allocPrint(
+        testing.allocator,
+        "PATH='{s}':$PATH SAFEUTILS_TRASH_DIR='{s}/{s}' SAFEUTILS_TRASH_INFO_DIR='{s}/{s}' '{s}' --revert-fzf",
+        .{ tmp_abs, tmp_abs, util.trash_files_dir, tmp_abs, util.trash_info_dir, getTrashExePath() },
+    );
+    defer testing.allocator.free(shell_command);
+    const result = runTrashViaScript(tmp.dir, shell_command) catch |err| switch (err) {
+        error.SkipZigTest => return error.SkipZigTest,
+        else => return err,
+    };
+    defer result.deinit();
+    for (names) |name| try expectFile(tmp.dir, name, name);
 }

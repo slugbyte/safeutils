@@ -21,10 +21,7 @@ pub const ClobberInfo = struct {
 /// Compute the trashinfo path for a trash file using default trash path resolution.
 pub fn trashinfoPathFor(allocator: Allocator, cwd: WorkDir, trash_path: []const u8) ![]const u8 {
     const trash_paths = try util.trash_paths.resolve(allocator, cwd.environ, .{});
-    const info_path = try util.trashinfo.filepathAt(allocator, trash_paths.info_dir, std.fs.path.basename(trash_path));
-    // not every trashed item gets a .trashinfo (macOS: items on other volumes)
-    if (try cwd.statNoFollow(info_path) == null) return "";
-    return try cwd.absolutePathZ(allocator, info_path);
+    return cwd.trashinfoPathAt(allocator, trash_paths, trash_path);
 }
 
 /// Check that every non-empty clobber path still exists on the filesystem.

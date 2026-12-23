@@ -34,46 +34,99 @@ pub fn move(self: WorkDir, path_src: []const u8, path_dest: []const u8) !void {
     };
 }
 
-/// fallback for move across mount points: copy then delete the source
+/// like move, but error.PathAlreadyExists instead of replacing what is at path_dest
+pub fn movePreserve(self: WorkDir, path_src: []const u8, path_dest: []const u8) !void {
+    if (try self.statNoFollow(path_dest) != null) return error.PathAlreadyExists;
+    self.dir.renamePreserve(path_src, self.dir, path_dest, self.io) catch |err| switch (err) {
+        error.CrossDevice => return self.moveAcrossMountPoints(path_src, path_dest),
+        // Some file systems have no exclusive rename, and not all of them say so with
+        // OperationUnsupported. The check above has to do there; a real problem fails again.
+        error.OperationUnsupported, error.PermissionDenied, error.Unexpected => {
+            return self.dir.rename(path_src, self.dir, path_dest, self.io);
+        },
+        else => return err,
+    };
+}
+
+/// fallback for move across mount points: copy then delete the source.
+/// error.PathAlreadyExists when something is at path_dest.
 fn moveAcrossMountPoints(self: WorkDir, path_src: []const u8, path_dest: []const u8) !void {
     const source_stat = try self.statNoFollow(path_src) orelse return error.FileNotFound;
     switch (source_stat.kind) {
         .file => {
-            try self.dir.copyFile(path_src, self.dir, path_dest, self.io, .{});
+            try self.copyFile(path_src, path_dest);
+            // The source is still whole when deleting it fails, so undo the copy.
+            errdefer self.dir.deleteFile(self.io, path_dest) catch {};
+            try self.dir.setFilePermissions(self.io, path_dest, source_stat.permissions, .{});
             try self.dir.deleteFile(self.io, path_src);
         },
         .sym_link => {
             var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const link_target = try self.readLink(path_src, &link_buffer);
             try self.dir.symLink(self.io, link_target, path_dest, .{});
+            errdefer self.dir.deleteFile(self.io, path_dest) catch {};
             try self.dir.deleteFile(self.io, path_src);
         },
         .directory => {
-            // A failed copy must not leave a partial tree at dest: callers treat
-            // dest as "not created" on error, so the half copy would be orphaned.
-            errdefer self.dir.deleteTree(self.io, path_dest) catch {};
-            try self.copyDirRecursive(path_src, path_dest, 0);
+            // Create dest here, before the cleanup is armed: an existing dest is an error
+            // like it is for rename, and must be neither merged into nor cleaned up.
+            try self.dir.createDir(self.io, path_dest, .fromMode(0o700));
+            {
+                // A failed copy must not leave a partial tree at dest: callers treat
+                // dest as "not created" on error, so the half copy would be orphaned.
+                errdefer self.dir.deleteTree(self.io, path_dest) catch {};
+                try self.copyDirRecursive(path_src, path_dest, 0);
+            }
+            // Not covered by the errdefer: when this stops halfway, dest is the only full copy.
             try self.dir.deleteTree(self.io, path_src);
         },
-        else => return error.FileNotFound,
+        else => return error.UnsupportedFileKind,
     }
+}
+
+/// Copy the content and mode of one file. error.PathAlreadyExists when something is at
+/// path_dest: callers move conflicts away first, so anything there now is not theirs.
+///
+/// Used in place of Io.Dir.copyFile, which on macOS drops fcopyfile errors such as a
+/// full disk (Zig 0.17.1) and reports a truncated copy as success.
+pub fn copyFile(self: WorkDir, path_src: []const u8, path_dest: []const u8) !void {
+    const source = try self.dir.openFile(self.io, path_src, .{});
+    defer source.close(self.io);
+    const source_stat = try source.stat(self.io);
+
+    if (try self.statNoFollow(path_dest) != null) return error.PathAlreadyExists;
+    var atomic_file = try self.dir.createFileAtomic(self.io, path_dest, .{
+        .permissions = source_stat.permissions,
+        // Asks for a named temp file, which the fallback below needs.
+        .replace = true,
+    });
+    defer atomic_file.deinit(self.io);
+
+    var file_reader = source.reader(self.io, &.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var file_writer = atomic_file.file.writer(self.io, &buffer);
+    _ = file_writer.interface.sendFileReadingAll(&file_reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err.?,
+        error.WriteFailed => return file_writer.err.?,
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
+
+    atomic_file.link(self.io) catch |err| switch (err) {
+        // See movePreserve.
+        error.OperationUnsupported, error.PermissionDenied, error.Unexpected => try atomic_file.replace(self.io),
+        else => return err,
+    };
 }
 
 /// Bounds copyDirRecursive. Each frame holds ~3 path buffers, so this keeps the
 /// worst case well under the default 8 MiB main-thread stack.
 const COPY_DEPTH_MAX: usize = 256;
 
-/// recursively copy a directory tree from src to dest within self.dir.
+/// recursively copy the content of a directory tree into the existing dir dest_path.
 /// Errors on any entry it cannot copy, because the caller deletes the source
 /// afterwards and a skipped entry would be lost.
 fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8, depth: usize) !void {
     if (depth >= COPY_DEPTH_MAX) return error.DirTreeTooDeep;
-
-    // create the top-level destination directory
-    self.dir.createDir(self.io, dest_path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
 
     var src_dir = try self.dir.openDir(self.io, src_path, .{ .iterate = true });
     defer src_dir.close(self.io);
@@ -93,16 +146,24 @@ fn copyDirRecursive(self: WorkDir, src_path: []const u8, dest_path: []const u8, 
             else => entry.kind,
         };
         switch (kind) {
-            .file => try self.dir.copyFile(child_src, self.dir, child_dest, self.io, .{}),
+            .file => try self.copyFile(child_src, child_dest),
             .sym_link => {
                 var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const link_target = try self.readLink(child_src, &link_buffer);
                 try self.dir.symLink(self.io, link_target, child_dest, .{});
             },
-            .directory => try self.copyDirRecursive(child_src, child_dest, depth + 1),
+            .directory => {
+                try self.dir.createDir(self.io, child_dest, .fromMode(0o700));
+                try self.copyDirRecursive(child_src, child_dest, depth + 1);
+            },
             else => return error.UnsupportedFileKind,
         }
     }
+
+    // Last, because a read-only dir could not be filled. Until then dest is private, so a
+    // private tree is never readable by others halfway.
+    const src_stat = try src_dir.stat(self.io);
+    try self.dir.setFilePermissions(self.io, dest_path, src_stat.permissions, .{});
 }
 
 /// stat a path and get null if FileNotFound
@@ -142,9 +203,26 @@ pub fn exists(self: WorkDir, path: []const u8) !bool {
     return false;
 }
 
-pub fn trashinfoWrite(self: WorkDir, allocator: Allocator, original_path: []const u8, trash_path: []const u8) !void {
-    const trash_paths = try util.trash_paths.resolve(allocator, self.environ, .{});
-    return self.trashinfoWriteAt(allocator, trash_paths, original_path, trash_path);
+/// Absolute path of the .trashinfo of a trashed item, or "" when it has none. Not every
+/// item gets one, see trashAt.
+pub fn trashinfoPathAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, trash_path: []const u8) ![]const u8 {
+    const info_path = try util.trashinfo.filepathAt(allocator, trash_paths.info_dir, std.fs.path.basename(trash_path));
+    const info_stat = self.statNoFollow(info_path) catch |err| switch (err) {
+        error.NameTooLong => return "",
+        else => return err,
+    };
+    if (info_stat == null) return "";
+    return try self.absolutePathZ(allocator, info_path);
+}
+
+/// trashinfoWriteAt, except that an item whose name has no room for the .trashinfo suffix
+/// goes without. It is in the trash by now, so an error would hide that, and --undo and the
+/// trash dir itself still work for it.
+fn trashinfoWriteIfFits(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, original_path: []const u8, trash_path: []const u8) !void {
+    self.trashinfoWriteAt(allocator, trash_paths, original_path, trash_path) catch |err| switch (err) {
+        error.NameTooLong => {},
+        else => return err,
+    };
 }
 
 pub fn trashinfoWriteAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, original_path: []const u8, trash_path: []const u8) !void {
@@ -174,6 +252,9 @@ pub fn trashinfoWriteAt(self: WorkDir, allocator: Allocator, trash_paths: TrashP
     try util.trashinfo.writeContent(&writer.interface, self.io, absolute_original_path, inode);
 }
 
+/// How many items of one name the trash can hold before trashing another fails.
+const TRASH_NAME_ATTEMPTS_MAX: usize = 100_000;
+
 /// move a file, directory or sym_link to the trash
 pub fn trash(self: WorkDir, allocator: Allocator, path: []const u8, kind: Io.File.Kind) ![]const u8 {
     const trash_paths = try util.trash_paths.resolve(allocator, self.environ, .{});
@@ -191,7 +272,7 @@ pub fn trashAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, pat
                     // other volumes trash into their own /Volumes/X/.Trashes/<uid>,
                     // revert and fetch only look in files_dir, so only those get a .trashinfo
                     if (isPathInDir(trash_path, trash_paths.files_dir)) {
-                        try self.trashinfoWriteAt(allocator, trash_paths, original_path, trash_path);
+                        try self.trashinfoWriteIfFits(allocator, trash_paths, original_path, trash_path);
                     }
                     return trash_path;
                 }
@@ -201,18 +282,28 @@ pub fn trashAt(self: WorkDir, allocator: Allocator, trash_paths: TrashPaths, pat
             try self.dir.createDirPath(self.io, trash_paths.files_dir);
             try self.dir.createDirPath(self.io, trash_paths.info_dir);
 
+            // Resolved first: a path through a symlink inside `path` is gone after the move.
+            const original_path = try self.absolutePathZ(allocator, path);
             const file_name = std.fs.path.basename(path);
 
             var filename_bumper = FilenameBumper.parse(file_name);
             var trash_path_sa = util.StackFilepathAllocator.empty;
             var trash_path = try filename_bumper.fmtFilepath(trash_path_sa.allocatorInvalidatePrevious(), trash_paths.files_dir);
 
-            while (try self.exists(trash_path)) {
-                filename_bumper.bump();
-                trash_path = try filename_bumper.fmtFilepath(trash_path_sa.allocatorInvalidatePrevious(), trash_paths.files_dir);
-            }
-            try self.move(path, trash_path);
-            try self.trashinfoWriteAt(allocator, trash_paths, path, trash_path);
+            // Claim the name with the move itself: checking first lets another trash running
+            // at the same time take it in between, and one of the two items would be lost.
+            for (0..TRASH_NAME_ATTEMPTS_MAX) |_| {
+                self.movePreserve(path, trash_path) catch |err| switch (err) {
+                    error.PathAlreadyExists => {
+                        filename_bumper.bump();
+                        trash_path = try filename_bumper.fmtFilepath(trash_path_sa.allocatorInvalidatePrevious(), trash_paths.files_dir);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            } else return error.TrashNamesExhausted;
+            try self.trashinfoWriteIfFits(allocator, trash_paths, original_path, trash_path);
             return allocator.dupe(u8, trash_path);
         },
         else => {
@@ -296,42 +387,60 @@ test "parseSystemTrashOutput" {
 /// `path` made absolute against the cwd and cleaned up (`.` and `..` removed).
 /// Symlinks are not resolved and the path doesn't need to exist, which is what
 /// callers want for files about to be created, moved, or trashed.
+///
+/// The exception is a path with `..` in it: its parent dir is resolved. The file system
+/// follows `link` before the `..` of `link/../f`, so cancelling the two out as text would
+/// name a different file than the one the path opens.
 pub fn absolutePathZ(self: WorkDir, allocator: Allocator, path: []const u8) ![:0]const u8 {
-    if (std.fs.path.isAbsolute(path)) {
-        var result_sa = util.StackFilepathAllocator.empty;
-        const result = try std.fs.path.resolve(result_sa.allocatorInvalidatePrevious(), &.{path});
-        return try allocator.dupeSentinel(u8, result, 0);
-    } else {
-        var cwd_path_buffer: util.FilepathBuffer = undefined;
-        const cwd_path = try self.realpathDir(&cwd_path_buffer);
-        var result_sa = util.StackFilepathAllocator.empty;
-        const result = try std.fs.path.resolve(result_sa.allocatorInvalidatePrevious(), &.{ cwd_path, path });
-        return try allocator.dupeSentinel(u8, result, 0);
+    if (hasParentComponent(path)) {
+        if (try self.realParentPathZ(allocator, path)) |real_path| return real_path;
     }
+    // Resolve with `allocator`: a long path needs several times its length while resolving,
+    // which does not fit a stack buffer of max_path_bytes.
+    var cwd_path_buffer: util.FilepathBuffer = undefined;
+    const base = if (std.fs.path.isAbsolute(path)) "/" else try self.realpathDir(&cwd_path_buffer);
+    const resolved = try std.fs.path.resolve(allocator, &.{ base, path });
+    defer allocator.free(resolved);
+    return try allocator.dupeSentinel(u8, resolved, 0);
 }
 
-/// check if two paths resolve to same location on the filesystem
+fn hasParentComponent(path: []const u8) bool {
+    var component_iterator = std.mem.splitScalar(u8, path, '/');
+    while (component_iterator.next()) |component| {
+        if (std.mem.eql(u8, component, "..")) return true;
+    }
+    return false;
+}
+
+/// `path` with its parent dir resolved by the file system, or null when that dir can't be
+/// resolved (it may not exist yet)
+fn realParentPathZ(self: WorkDir, allocator: Allocator, path: []const u8) !?[:0]const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    const basename = std.fs.path.basename(trimmed);
+    // `..` and `.` name a dir by where it is, there is no last component to keep.
+    const is_dir_reference = std.mem.eql(u8, basename, "..") or std.mem.eql(u8, basename, ".");
+    const real_part = if (is_dir_reference) trimmed else std.fs.path.dirname(trimmed) orelse return null;
+
+    var real_path_buffer: util.FilepathBuffer = undefined;
+    const real_path_len = self.dir.realPathFile(self.io, real_part, &real_path_buffer) catch return null;
+    const real_path = real_path_buffer[0..real_path_len];
+    if (is_dir_reference) return try allocator.dupeSentinel(u8, real_path, 0);
+    return try std.fs.path.joinZ(allocator, &.{ real_path, basename });
+}
+
 /// true when both paths name the same place. Each path's parent dir is resolved
 /// with symlinks followed, so `link/f` and `real/f` match when link -> real.
 /// The last component is not followed: a symlink and its target are different.
-pub fn isPathSameLocation(self: WorkDir, path_a: []const u8, path_b: []const u8) !bool {
-    var buffer: [8 * std.fs.max_path_bytes]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buffer);
-    const arena = fba.allocator();
-
-    var cwd_path_buffer: util.FilepathBuffer = undefined;
-    const cwd_path = try self.realpathDir(&cwd_path_buffer);
-    const resolve_a = try self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path_a }));
-    const resolve_b = try self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path_b }));
+pub fn isPathSameLocation(self: WorkDir, arena: Allocator, path_a: []const u8, path_b: []const u8) !bool {
+    const resolve_a = try self.resolvePath(arena, path_a);
+    const resolve_b = try self.resolvePath(arena, path_b);
     return std.mem.eql(u8, resolve_a, resolve_b);
 }
 
 /// `path` made absolute against self.dir with its parent dir's symlinks resolved
 /// (same resolution as isPathSameLocation). The last component is not followed.
 pub fn resolvePath(self: WorkDir, arena: Allocator, path: []const u8) ![]const u8 {
-    var cwd_path_buffer: util.FilepathBuffer = undefined;
-    const cwd_path = try self.realpathDir(&cwd_path_buffer);
-    return self.resolveParent(arena, try std.fs.path.resolve(arena, &.{ cwd_path, path }));
+    return self.resolveParent(arena, try self.absolutePathZ(arena, path));
 }
 
 /// true when `path` is strictly below `dir` (lexical, component boundary)
@@ -402,4 +511,168 @@ pub fn hashFilepathSha256(self: WorkDir, path: []const u8, digest_buffer: *[Sha2
     defer file.close(self.io);
 
     try self.hashFileSha256(file, digest_buffer);
+}
+
+const t = std.testing;
+
+/// A WorkDir on a tmp dir. The environ is only read to resolve the default trash dir.
+fn testWorkDir(tmp: *const std.testing.TmpDir) WorkDir {
+    return init(t.io, undefined, tmp.dir);
+}
+
+fn testExpectContent(work_dir: WorkDir, path: []const u8, expected: []const u8) !void {
+    const content = try work_dir.filepathRead(t.allocator, path);
+    defer t.allocator.free(content);
+    try t.expectEqualStrings(expected, content);
+}
+
+test "TEST: copyFile keeps content and mode around the copy buffer size" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+
+    const content = try t.allocator.alloc(u8, 200_000);
+    defer t.allocator.free(content);
+    for (content, 0..) |*byte, index| byte.* = @truncate(index *% 31);
+
+    for ([_]usize{ 0, 1, 64 * 1024, 64 * 1024 + 1, content.len }) |len| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src", .data = content[0..len], .flags = .{ .permissions = .fromMode(0o750) } });
+        try work_dir.copyFile("src", "dest");
+        try testExpectContent(work_dir, "dest", content[0..len]);
+        try t.expectEqual(0o750, (try work_dir.stat("dest")).?.permissions.toMode() & 0o777);
+        try tmp.dir.deleteFile(t.io, "dest");
+        try tmp.dir.deleteFile(t.io, "src");
+    }
+}
+
+test "TEST: copyFile never replaces dest, not even a dangling symlink" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src", .data = "new" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dest", .data = "old" });
+    try tmp.dir.symLink(t.io, "missing", "link", .{});
+
+    try t.expectError(error.PathAlreadyExists, work_dir.copyFile("src", "dest"));
+    try t.expectError(error.PathAlreadyExists, work_dir.copyFile("src", "link"));
+    try testExpectContent(work_dir, "dest", "old");
+    try t.expect(try work_dir.stat("link") == null);
+}
+
+test "TEST: moving a dir across mount points keeps content, links and modes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    try tmp.dir.createDir(t.io, "src", .fromMode(0o750));
+    try tmp.dir.createDir(t.io, "src/private", .fromMode(0o700));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/private/key", .data = "secret", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.symLink(t.io, "missing", "src/link", .{});
+
+    // Called directly, since the test has no second file system to move to.
+    try work_dir.moveAcrossMountPoints("src", "dest");
+    try t.expect(try work_dir.statNoFollow("src") == null);
+    try testExpectContent(work_dir, "dest/private/key", "secret");
+    try t.expectEqual(0o750, (try work_dir.stat("dest")).?.permissions.toMode() & 0o777);
+    try t.expectEqual(0o700, (try work_dir.stat("dest/private")).?.permissions.toMode() & 0o777);
+    try t.expectEqual(0o600, (try work_dir.stat("dest/private/key")).?.permissions.toMode() & 0o777);
+    var link_buffer: util.FilepathBuffer = undefined;
+    try t.expectEqualStrings("missing", try work_dir.readLink("dest/link", &link_buffer));
+}
+
+test "TEST: moving across mount points refuses an existing dest and leaves both sides alone" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dest");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/f", .data = "src" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dest/f", .data = "dest" });
+
+    try t.expectError(error.PathAlreadyExists, work_dir.moveAcrossMountPoints("src", "dest"));
+    try t.expectError(error.PathAlreadyExists, work_dir.moveAcrossMountPoints("src/f", "dest/f"));
+    try testExpectContent(work_dir, "src/f", "src");
+    try testExpectContent(work_dir, "dest/f", "dest");
+}
+
+test "TEST: a dir move across mount points that can't delete all of src keeps the full copy" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    try tmp.dir.createDirPath(t.io, "src/locked");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/a", .data = "a" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/locked/b", .data = "b" });
+    // Entries of a dir without the write bit can be read but not deleted.
+    try tmp.dir.setFilePermissions(t.io, "src/locked", .fromMode(0o500), .{});
+    defer for ([_][]const u8{ "src/locked", "dest/locked" }) |path| {
+        tmp.dir.setFilePermissions(t.io, path, .fromMode(0o700), .{}) catch {};
+    };
+
+    if (work_dir.moveAcrossMountPoints("src", "dest")) |_| {
+        // Root ignores the mode, and then there is nothing to test.
+        return error.SkipZigTest;
+    } else |_| {}
+    try testExpectContent(work_dir, "dest/a", "a");
+    try testExpectContent(work_dir, "dest/locked/b", "b");
+}
+
+test "TEST: trashing the same name twice keeps both, also when the first is a dangling symlink" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    var arena_instance = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const trash_paths: TrashPaths = .{ .files_dir = "trash/files", .info_dir = "trash/info" };
+
+    try tmp.dir.symLink(t.io, "missing", "item", .{});
+    const first = try work_dir.trashAt(arena, trash_paths, "item", .sym_link);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "item", .data = "file" });
+    const second = try work_dir.trashAt(arena, trash_paths, "item", .file);
+
+    try t.expect(!std.mem.eql(u8, first, second));
+    try t.expectEqual(.sym_link, (try work_dir.statNoFollow(first)).?.kind);
+    try testExpectContent(work_dir, second, "file");
+}
+
+test "TEST: absolutePathZ follows a symlink before the .. after it" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    var arena_instance = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    try tmp.dir.createDirPath(t.io, "other/dir");
+    try tmp.dir.symLink(t.io, "other/dir", "link", .{});
+    var root_buffer: util.FilepathBuffer = undefined;
+    const root = try work_dir.realpathDir(&root_buffer);
+
+    const Case = struct { path: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "link/../f", .expected = "/other/f" },
+        .{ .path = "link/../f/", .expected = "/other/f" },
+        .{ .path = "link/..", .expected = "/other" },
+        .{ .path = "other/../f", .expected = "/f" },
+        .{ .path = "link", .expected = "/link" },
+        .{ .path = "./link/f", .expected = "/link/f" },
+        // Nothing to resolve yet, so `..` is cancelled out as text.
+        .{ .path = "missing/../f", .expected = "/f" },
+    };
+    for (cases) |case| {
+        const expected = try std.mem.concat(arena, u8, &.{ root, case.expected });
+        try t.expectEqualStrings(expected, try work_dir.absolutePathZ(arena, case.path));
+        const absolute_input = try std.fs.path.join(arena, &.{ root, case.path });
+        try t.expectEqualStrings(expected, try work_dir.absolutePathZ(arena, absolute_input));
+    }
+}
+
+test "TEST: absolutePathZ handles paths close to the length limit" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const work_dir = testWorkDir(&tmp);
+    // A '/' every 10 bytes, ending in a name.
+    var long: [1001]u8 = @splat('a');
+    for (0..100) |index| long[index * 10] = '/';
+    const result = try work_dir.absolutePathZ(t.allocator, &long);
+    defer t.allocator.free(result);
+    try t.expectEqualStrings(&long, result);
 }

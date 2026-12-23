@@ -22,8 +22,8 @@ pub const TrashPaths = struct {
 };
 
 pub fn resolve(allocator: Allocator, environ: *const util.env.Map, options: ResolveOptions) !TrashPaths {
-    const env_trash_dir = util.env.getOptional(environ, ENV_TRASH_DIR);
-    const env_trash_info_dir = util.env.getOptional(environ, ENV_TRASH_INFO_DIR);
+    const env_trash_dir = nonEmptyVar(environ, ENV_TRASH_DIR);
+    const env_trash_info_dir = nonEmptyVar(environ, ENV_TRASH_INFO_DIR);
 
     const files_dir = if (options.cli_trash_dir) |path|
         path
@@ -73,6 +73,14 @@ pub fn resolve(allocator: Allocator, environ: *const util.env.Map, options: Reso
         .use_system_trash = builtin.os.tag == .macos and
             options.cli_trash_dir == null and env_trash_dir == null,
     };
+}
+
+/// `VAR= cmd` is a common way to unset a var for one command. An empty dir would mean the
+/// cwd, where --prune finds no trash files and deletes every .trashinfo as dead.
+fn nonEmptyVar(environ: *const util.env.Map, key: []const u8) ?[]const u8 {
+    const value = util.env.getOptional(environ, key) orelse return null;
+    if (value.len == 0) return null;
+    return value;
 }
 
 fn deriveInfoDirFromFilesDir(allocator: Allocator, files_dir: []const u8) ![]const u8 {

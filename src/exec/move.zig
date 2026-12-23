@@ -129,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             // CHECK SAME LOCATION
-            if (try ctx.cwd.isPathSameLocation(src_path, same_location_dest_path)) {
+            if (try ctx.cwd.isPathSameLocation(arena, src_path, same_location_dest_path)) {
                 try ctx.reporter.pushError("src and dest cannot be same location: ({s} == {s})", .{ src_path, same_location_dest_path });
             } else if (!case_only) {
                 try checkMovePair(&ctx, src_path, same_location_dest_path);
@@ -140,7 +140,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             const undo_data = try move(&ctx, src_path, dest_path);
-            persistUndoLog(&ctx, &.{undo_data});
+            MoveUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon", &.{undo_data});
         },
         else => {
             const src_path_list = ctx.positionals[0 .. ctx.positionals.len - 1];
@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
                     if (try ctx.cwd.statNoFollow(real_dest_path)) |real_dest_stat| {
                         _ = try checkDest(&ctx, real_dest_path, real_dest_stat, true);
                     }
-                    if (try ctx.cwd.isPathSameLocation(src_path, real_dest_path)) {
+                    if (try ctx.cwd.isPathSameLocation(arena, src_path, real_dest_path)) {
                         try ctx.reporter.pushError("src and dest cannot be same location: ({s} == {s})", .{ src_path, real_dest_path });
                     } else {
                         try checkMovePair(&ctx, src_path, real_dest_path);
@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
                 const undo_data = try move(&ctx, src_path, dest_path);
                 try undo_list.append(arena, undo_data);
             }
-            persistUndoLog(&ctx, undo_list.items);
+            MoveUndoLog.record(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon", undo_list.items);
             if (!ctx.flag_silent) util.log("moved {d}/{d} files", .{ src_path_list.len, src_path_list.len });
         },
     }
@@ -363,12 +363,6 @@ pub fn move(ctx: *Context, src_path: [:0]const u8, dest_path: [:0]const u8) !Mov
         util.log("{s} > {s}", .{ src_path, real_dest_path });
     }
     return undo;
-}
-
-fn persistUndoLog(ctx: *Context, undo_files: []const MoveUndoData) void {
-    const log_path = util.UndoLog.logPath(ctx.arena, ctx.io, ctx.cwd.environ, "move-undo.zon") catch return;
-    const was_reset = MoveUndoLog.appendAndSave(ctx.arena, ctx.io, log_path, undo_files) catch false;
-    if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
 }
 
 pub fn undoMove(ctx: *Context) !void {

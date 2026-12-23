@@ -478,8 +478,7 @@ pub fn copyTree(self: Store, src: []const u8, dest: []const u8, bad_path: *[]con
     for (files) |file| {
         const dest_path = try std.fs.path.join(self.arena, &.{ dest, file.path });
         try Io.Dir.cwd().createDirPath(self.io, std.fs.path.dirname(dest_path).?);
-        // With no permissions given, copyFile keeps the source file's.
-        try Io.Dir.copyFile(Io.Dir.cwd(), try std.fs.path.join(self.arena, &.{ src, file.path }), Io.Dir.cwd(), dest_path, self.io, .{});
+        try util.WorkDir.cwd(self.io, undefined).copyFile(try std.fs.path.join(self.arena, &.{ src, file.path }), dest_path);
     }
 }
 
@@ -500,7 +499,7 @@ pub fn copyAtomic(self: Store, src: []const u8, dest: []const u8) !void {
     // A leftover from a crashed run may be a file or a half-copied tree.
     try Io.Dir.cwd().deleteTree(self.io, tmp_path);
     errdefer Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
-    try Io.Dir.copyFile(Io.Dir.cwd(), src, Io.Dir.cwd(), tmp_path, self.io, .{});
+    try util.WorkDir.cwd(self.io, undefined).copyFile(src, tmp_path);
     try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), dest, self.io);
 }
 

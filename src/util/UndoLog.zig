@@ -49,16 +49,33 @@ pub fn UndoLog(comptime FileEntry: type) type {
             }) catch return error.UndoLogCorrupt;
         }
 
-        /// Serialize entries and write to the log file.
+        /// Serialize entries and write to the log file. Goes through a temp file and a
+        /// rename, so a full disk or a crash leaves the old log instead of a cut off one.
         pub fn write(io: Io, log_path: [:0]const u8, entries: []const Entry) !void {
-            const file = Io.Dir.cwd().createFile(io, log_path, .{}) catch
+            var atomic_file = Io.Dir.cwd().createFileAtomic(io, log_path, .{ .replace = true }) catch
                 return error.UndoLogWriteFailed;
-            defer file.close(io);
+            defer atomic_file.deinit(io);
             var write_buffer: [4 * 1024]u8 = undefined;
-            var writer = file.writer(io, &write_buffer);
+            var writer = atomic_file.file.writer(io, &write_buffer);
             std.zon.stringify.serialize(entries, .{}, &writer.interface) catch
                 return error.UndoLogWriteFailed;
             writer.interface.flush() catch return error.UndoLogWriteFailed;
+            atomic_file.replace(io) catch return error.UndoLogWriteFailed;
+        }
+
+        /// Add an entry for a command that just did its work. Never fails, because it is too
+        /// late for that, but says so: without a new entry --undo would undo an older command.
+        pub fn record(allocator: Allocator, io: Io, environ: *const util.env.Map, log_filename: []const u8, files: []const FileEntry) void {
+            const was_reset = recordOrFail(allocator, io, environ, log_filename, files) catch |err| {
+                util.log("warning: could not save undo history ({t}), --undo will not undo this", .{err});
+                return;
+            };
+            if (was_reset) util.log("warning: undo history was corrupt and has been reset", .{});
+        }
+
+        fn recordOrFail(allocator: Allocator, io: Io, environ: *const util.env.Map, log_filename: []const u8, files: []const FileEntry) !bool {
+            const log_path = try logPath(allocator, io, environ, log_filename);
+            return appendAndSave(allocator, io, log_path, files);
         }
 
         /// Read existing log, append a new entry, trim to max_entries, and

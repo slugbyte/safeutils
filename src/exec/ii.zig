@@ -1562,7 +1562,7 @@ fn storeBuilt(ctx: *Context, store: *Store, built: []const Built, stage_dir: []c
     for (built, 0..) |item, index| {
         const stored = try std.fs.path.join(ctx.arena, &.{ stage_dir, try util.fmt(ctx.arena, "{d}", .{index}) });
         switch (item.install.kind) {
-            .file => try Io.Dir.copyFile(cwd, item.source, cwd, stored, ctx.io, .{}),
+            .file => try util.WorkDir.cwd(ctx.io, ctx.environ_map).copyFile(item.source, stored),
             .dir => {
                 var bad_path: []const u8 = "";
                 try store.copyTree(item.source, stored, &bad_path);
